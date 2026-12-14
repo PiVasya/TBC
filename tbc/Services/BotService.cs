@@ -61,7 +61,7 @@ namespace tbc.Services
             await _db.SaveChangesAsync();
 
             // 3) стартуем контейнер
-            await RestartContainerAsync(bot, initialStatus: "Running");
+            await RestartContainerAsync(bot);
 
             return ToDto(bot);
         }
@@ -130,8 +130,7 @@ namespace tbc.Services
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null) return false;
 
-            await RestartContainerAsync(bot,initialStatus: "Running");
-            return bot.Status == "Running";
+            return (await RestartContainerAsync(bot)) is null;
         }
 
         public async Task<BotDto?> RebuildAsync(int id, UpdateBotRequest req)
@@ -139,14 +138,10 @@ namespace tbc.Services
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null) return null;
 
-            // обновляем поля
-            bot.Name = req.Name;
-            bot.Token = req.TelegramToken;
-            bot.AdminId = req.AdminId;
-            await _db.SaveChangesAsync();
-
-            // пересобираем и рестартим
-            await RestartContainerAsync(bot, initialStatus: "Running");
+            // Apply the requested settings only if the new version is successfully started.
+            var error = await RestartContainerAsync(bot, req);
+            if (error is not null)
+                throw new BotDeploymentException(error);
             return ToDto(bot);
         }
 
@@ -155,103 +150,127 @@ namespace tbc.Services
             => new BotDto(b.Id, b.Name, b.Token, b.AdminId, b.ContainerId, b.Status, b.CreatedAt);
 
         /// <summary>
-        /// Универсальный метод: останавливает старый контейнер, собирает+запускает новый и сохраняет статус.
+        /// Returns null on success, otherwise a safe error message for the caller.
+        /// The currently registered container and its settings are unchanged if preparation fails.
         /// </summary>
-        private async Task RestartContainerAsync(
-            BotInstance bot,
-            string initialStatus)
+        private async Task<string?> RestartContainerAsync(BotInstance bot, UpdateBotRequest? settings = null)
         {
-            Console.WriteLine($"[BotService] === RestartContainerAsync start for BotId={bot.Id} ===");
-            Console.WriteLine($"[BotService] templatesPath = {_templatesPath}");
+            Console.WriteLine($"[BotService] === Prepare build for BotId={bot.Id} ===");
+            var oldId = bot.ContainerId;
+            BuiltBotImage image;
 
-            // 1) остановить старый контейнер
-            if (!string.IsNullOrEmpty(bot.ContainerId))
+            try
             {
-                Console.WriteLine($"[BotService] Stopping old container: {bot.ContainerId}");
-                try { await _builder.StopAndRemoveBot(bot.Id, bot.ContainerId); }
+                // Load the latest saved schema before touching the active container.
+                var schema = await _db.BotSchemas
+                    .AsNoTracking()
+                    .Where(s => s.BotInstanceId == bot.Id)
+                    .OrderByDescending(s => s.CreatedAt)
+                    .ThenByDescending(s => s.Id)
+                    .Select(s => new { s.Id, s.Content })
+                    .FirstOrDefaultAsync()
+                    ?? throw new InvalidOperationException("Schema not found");
+                var schemaJson = schema.Content;
+                Console.WriteLine($"[BotService] Loaded schema ID={schema.Id}, JSON length={schemaJson.Length}");
+
+                // Normalize schema for the existing generator.
+                var root = JToken.Parse(schemaJson);
+                var clean = new JObject(
+                    new JProperty("nodes", new JArray(root["nodes"]!
+                        .Select(n => new JObject(
+                            new JProperty("id", n["id"]!),
+                            new JProperty("type", n["type"]!),
+                            new JProperty("data", n["data"]!)
+                        )))),
+                    new JProperty("edges", new JArray(root["edges"]!
+                        .Select(e => new JObject(
+                            new JProperty("source", e["source"]!),
+                            new JProperty("target", e["target"]!)
+                        ))))
+                );
+                var cleanJson = clean.ToString(Formatting.None);
+                Console.WriteLine($"[BotService] Clean JSON length={cleanJson.Length}");
+                // Generate the new source files.
+                Console.WriteLine($"[BotService] Calling SchemaCodeGenerator.GenerateCode...");
+                var (generatedCode, generatedProj, generatedDocker) =
+                    SchemaCodeGenerator.GenerateCode(
+                        schemaJson: cleanJson,
+                        telegramToken: settings?.TelegramToken ?? bot.Token,
+                        BotId : bot.Id,
+                        adminChatId: Convert.ToInt64(settings?.AdminId ?? bot.AdminId),
+                        templatesPath: _templatesPath);
+                Console.WriteLine($"[BotService] GeneratedCode length={generatedCode.Length}");
+                Console.WriteLine($"[BotService] GeneratedProj length={generatedProj.Length}");
+                Console.WriteLine($"[BotService] GeneratedDocker length={generatedDocker.Length}");
+
+                image = await _builder.BuildImageAsync(
+                    bot.Id, schema.Id, generatedCode, generatedProj, generatedDocker);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[BotService] ERROR: Preparation/build failed for BotId={bot.Id}: {ex.Message}");
+                if (string.IsNullOrEmpty(oldId))
+                {
+                    bot.Status = "Error";
+                    await _db.SaveChangesAsync();
+                }
+                // No Docker operation on the old container has occurred. Keep its ID,
+                // status and active configuration rather than reporting a successful rebuild.
+                return "Bot generation or image build failed; the previous container was not changed. See API logs.";
+            }
+
+            // Commit point for this stage: the new image is ready. Only now may we
+            // stop/remove the old container. Rollback after a launch failure is a later patch.
+            if (!string.IsNullOrEmpty(oldId))
+            {
+                try
+                {
+                    Console.WriteLine($"[BotService] Build succeeded. Removing old container: {oldId}");
+                    await _builder.StopAndRemoveBot(bot.Id, oldId);
+                }
                 catch (Exception ex)
                 {
-                    // Do not discard the registration or start a duplicate bot
-                    // if the old container could not be safely removed.
+                    // Preserve registration and do not start a duplicate if removal failed.
                     Console.WriteLine($"[BotService] ERROR: StopAndRemove failed: {ex.Message}");
                     bot.Status = "Error";
                     await _db.SaveChangesAsync();
-                    return;
+                    return "New image built, but the previous container could not be removed. See API logs.";
                 }
+
                 bot.ContainerId = null;
+                bot.Status = "Stopped";
+                await _db.SaveChangesAsync();
             }
 
-            // 2) пометить статус
-            bot.Status = initialStatus;
-            await _db.SaveChangesAsync();
-            Console.WriteLine($"[BotService] Status set to '{initialStatus}' in DB");
-
-            // 3) загрузить схему
-            var schema = await _db.BotSchemas
-                .AsNoTracking()
-                .Where(s => s.BotInstanceId == bot.Id)
-                .OrderByDescending(s => s.CreatedAt)
-                .ThenByDescending(s => s.Id)
-                .Select(s => new { s.Id, s.Content })
-                .FirstOrDefaultAsync()
-                ?? throw new InvalidOperationException("Schema not found");
-            var schemaJson = schema.Content;
-            Console.WriteLine($"[BotService] Loaded schema ID={schema.Id}, JSON length={schemaJson.Length}");
-
-            // 4) очистить схему
-            var root = JToken.Parse(schemaJson);
-            var clean = new JObject(
-                new JProperty("nodes", new JArray(root["nodes"]!
-                    .Select(n => new JObject(
-                        new JProperty("id", n["id"]!),
-                        new JProperty("type", n["type"]!),
-                        new JProperty("data", n["data"]!)
-                    )))),
-                new JProperty("edges", new JArray(root["edges"]!
-                    .Select(e => new JObject(
-                        new JProperty("source", e["source"]!),
-                        new JProperty("target", e["target"]!)
-                    ))))
-            );
-            var cleanJson = clean.ToString(Formatting.None);
-            Console.WriteLine($"[BotService] Clean JSON length={cleanJson.Length}");
-            Console.WriteLine($"[BotService] AdminId = {Convert.ToInt64(bot.AdminId)}");
-            // 5) генерируем код
-            Console.WriteLine($"[BotService] Calling SchemaCodeGenerator.GenerateCode...");
-            var (generatedCode, generatedProj, generatedDocker) =
-                SchemaCodeGenerator.GenerateCode(
-                    schemaJson: cleanJson,
-                    telegramToken: bot.Token,
-                    BotId : bot.Id,
-                    adminChatId: Convert.ToInt64(bot.AdminId),
-                    templatesPath: _templatesPath);
-            Console.WriteLine($"[BotService] GeneratedCode length={generatedCode.Length}");
-            Console.WriteLine($"[BotService] GeneratedProj length={generatedProj.Length}");
-            Console.WriteLine($"[BotService] GeneratedDocker length={generatedDocker.Length}");
-
-            // 6) что пойдёт в контейнер
-            Console.WriteLine($"[BotService] Final code length={generatedCode.Length}, proj length={generatedProj.Length}, docker length={generatedDocker.Length}");
+            string newId;
             try
             {
-                Console.WriteLine($"[BotService] Invoking DockerBotBuilder.CreateAndRunBot...");
-                var newId = await _builder.CreateAndRunBot(
-                    botId: bot.Id,
-                    schemaId: schema.Id,
-                    botCode: generatedCode,
-                    botProj: generatedProj,
-                    botDocker: generatedDocker);
-                bot.ContainerId = newId;
-                bot.Status = "Running";
-                Console.WriteLine($"[BotService] New container started: {newId}");
+                newId = await _builder.RunBotAsync(image);
             }
             catch (Exception ex)
             {
                 bot.Status = "Error";
-                Console.WriteLine($"[BotService] ERROR: CreateAndRunBot failed: {ex.Message}");
+                await _db.SaveChangesAsync();
+                Console.WriteLine($"[BotService] ERROR: New container launch failed: {ex.Message}");
+                return "New image built, but container launch failed. See API logs.";
             }
 
+            bot.ContainerId = newId;
+            bot.Status = "Running";
+            if (settings is not null)
+            {
+                bot.Name = settings.Name;
+                bot.Token = settings.TelegramToken;
+                bot.AdminId = settings.AdminId;
+            }
             await _db.SaveChangesAsync();
-            Console.WriteLine($"[BotService] === RestartContainerAsync end for BotId={bot.Id} ===");
+            Console.WriteLine($"[BotService] === New container registered: {newId} ===");
+            return null;
         }
+    }
+
+    public sealed class BotDeploymentException : Exception
+    {
+        public BotDeploymentException(string message) : base(message) { }
     }
 }

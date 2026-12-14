@@ -2,108 +2,118 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Threading.Tasks;
-using Microsoft.AspNetCore.Hosting;
 
 namespace tbc.Services
 {
     public class DockerBotBuilder : IDockerBotBuilder
     {
-        private readonly string _tmplDir;
         private readonly string _networkName;
         private readonly DockerResourceIdentity _identity;
         private readonly IContainerService _containers;
 
-        public DockerBotBuilder(IWebHostEnvironment env, DockerResourceIdentity identity,
-                                IContainerService containers)
+        public DockerBotBuilder(DockerResourceIdentity identity, IContainerService containers)
         {
-            _tmplDir = Path.Combine(env.ContentRootPath, "Templates");
-            Console.WriteLine($"[DockerBotBuilder] Templates directory: {_tmplDir}");
-
             _identity = identity;
             _containers = containers;
             _networkName = identity.NetworkName;
             Console.WriteLine($"[DockerBotBuilder] Using compose network: {_networkName}");
         }
 
-        public async Task<string> CreateAndRunBot(
+        // Only builds an image. Never starts or stops any container.
+        public async Task<BuiltBotImage> BuildImageAsync(
             int botId,
             int schemaId,
             string botCode,
             string botProj,
             string botDocker)
         {
-            var labels = _identity.CreateLabels(botId, schemaId);
-            // The project name is validated and all other label values are numeric.
-            var labelArguments = string.Join(" ", labels.Select(label => $"--label {label.Key}={label.Value}"));
-
-            // 1) Папка для проекта
-            var folderName = "bot_" + Guid.NewGuid().ToString("N");
-            var basePath = Path.Combine("/tmp", folderName);
-            Directory.CreateDirectory(basePath);
-            Console.WriteLine($"[DockerBotBuilder] Working dir: {basePath}");
-
-            // 2) csproj: если user-proj не пустой — используем его, иначе читаем шаблон
-            var projPath = Path.Combine(basePath, "BotCode.csproj");
-            File.WriteAllText(projPath, botProj);
-            Console.WriteLine($"[DockerBotBuilder] Wrote csproj to {projPath} (length={botProj.Length})");
-
-            
-            
-            var codePath = Path.Combine(basePath, "Program.cs");
-            File.WriteAllText(codePath, botCode);
-            Console.WriteLine($"[DockerBotBuilder] Wrote Program.cs to {codePath} (length={botCode.Length})");
-
-            // 4) Dockerfile: если user-docker не пустой — используем его, иначе читаем шаблон
-            var dfPath = Path.Combine(basePath, "Dockerfile");
-            File.WriteAllText(dfPath, botDocker);
-            Console.WriteLine($"[DockerBotBuilder] Wrote Dockerfile to {dfPath} (length={botDocker.Length})");
-
-            // 5) Тэг образа
-            // The suffix distinguishes multiple builds of the same schema.
+            var labels = CreateLabelArguments(botId, schemaId);
             var buildId = Guid.NewGuid().ToString("N");
             var imageTag = $"tbc-bot-{botId}:v{schemaId}-{buildId}";
             var containerName = $"tbc-bot-{botId}-v{schemaId}-{buildId}";
+            var basePath = Path.Combine("/tmp", "bot_" + buildId);
+            Directory.CreateDirectory(basePath);
+
+            Console.WriteLine($"[DockerBotBuilder] Working dir: {basePath}");
             Console.WriteLine($"[DockerBotBuilder] Image tag = {imageTag}");
 
-            // 6) Сборка Docker-образа
-            Console.WriteLine($"[DockerBotBuilder] Building image…");
-            var buildOut = await RunProcessOrThrow("docker", $"build {labelArguments} -t {imageTag} {basePath}");
-            Console.WriteLine($"[DockerBotBuilder] Build output:\n{buildOut}");
+            try
+            {
+                await File.WriteAllTextAsync(Path.Combine(basePath, "BotCode.csproj"), botProj);
+                await File.WriteAllTextAsync(Path.Combine(basePath, "Program.cs"), botCode);
+                await File.WriteAllTextAsync(Path.Combine(basePath, "Dockerfile"), botDocker);
 
-            // 7) Запуск контейнера в сети Compose
-            Console.WriteLine($"[DockerBotBuilder] Running container in network '{_networkName}'…");
-            var runOut = await RunProcessOrThrow(
-                "docker",
-                $"run -d {labelArguments} --name {containerName} --network {_networkName} {imageTag}"
-            );
+                Console.WriteLine("[DockerBotBuilder] Building image...");
+                await RunProcessOrThrow("docker", new[] { "build" }.Concat(labels)
+                    .Concat(new[] { "-t", imageTag, basePath }));
+                Console.WriteLine($"[DockerBotBuilder] Image built: {imageTag}");
+
+                return new BuiltBotImage(botId, schemaId, imageTag, containerName);
+            }
+            finally
+            {
+                // The build context may contain a Telegram token; it is no longer needed.
+                try
+                {
+                    Directory.Delete(basePath, recursive: true);
+                    Console.WriteLine($"[DockerBotBuilder] Removed build context: {basePath}");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[DockerBotBuilder] WARNING: Build context cleanup failed: {ex.Message}");
+                }
+            }
+        }
+
+        // Start a container only after the caller has completed the build stage.
+        public async Task<string> RunBotAsync(BuiltBotImage image)
+        {
+            var labels = CreateLabelArguments(image.BotId, image.SchemaId);
+            Console.WriteLine($"[DockerBotBuilder] Running image {image.ImageTag} in network '{_networkName}'...");
+            var runOut = await RunProcessOrThrow("docker", new[] { "run", "-d" }.Concat(labels)
+                .Concat(new[] { "--name", image.ContainerName, "--network", _networkName, image.ImageTag }));
             var containerId = runOut.Trim();
-            Console.WriteLine($"[DockerBotBuilder] Run output (containerId): {containerId}");
-            Console.WriteLine($"[DockerBotBuilder] === CreateAndRunBot end ===");
+            if (!DockerResourceIdentity.IsFullContainerId(containerId))
+                throw new InvalidOperationException("Docker did not return a full container ID.");
 
+            Console.WriteLine($"[DockerBotBuilder] New container ID: {containerId}");
             return containerId;
         }
 
         public Task StopAndRemoveBot(int botId, string containerId) =>
             _containers.StopAndRemoveBotAsync(botId, containerId);
 
-        private static async Task<string> RunProcessOrThrow(string fileName, string arguments)
+        private IEnumerable<string> CreateLabelArguments(int botId, int schemaId) =>
+            _identity.CreateLabels(botId, schemaId)
+                .SelectMany(label => new[] { "--label", $"{label.Key}={label.Value}" });
+
+        private static async Task<string> RunProcessOrThrow(string fileName, IEnumerable<string> arguments)
         {
-            Console.WriteLine($"[DockerBotBuilder] >>> {fileName} {arguments}");
-            var psi = new ProcessStartInfo(fileName, arguments)
+            var args = arguments.ToArray();
+            Console.WriteLine($"[DockerBotBuilder] >>> {fileName} {string.Join(" ", args)}");
+            var psi = new ProcessStartInfo(fileName)
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false
             };
-            using var proc = Process.Start(psi)!;
-            var outp = await proc.StandardOutput.ReadToEndAsync();
-            var err = await proc.StandardError.ReadToEndAsync();
-            proc.WaitForExit();
+            foreach (var arg in args)
+                psi.ArgumentList.Add(arg);
+
+            using var proc = Process.Start(psi)
+                ?? throw new InvalidOperationException($"Failed to start {fileName}.");
+            // Drain both streams concurrently so large Docker build logs cannot deadlock the process.
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync());
+            var outp = await stdoutTask;
+            var err = await stderrTask;
+
             Console.WriteLine($"[DockerBotBuilder] <<< exitCode={proc.ExitCode}");
             if (!string.IsNullOrEmpty(outp)) Console.WriteLine($"[DockerBotBuilder] STDOUT:\n{outp}");
             if (!string.IsNullOrEmpty(err)) Console.WriteLine($"[DockerBotBuilder] STDERR:\n{err}");
             if (proc.ExitCode != 0)
-                throw new Exception($"{fileName} {arguments} failed with code {proc.ExitCode}");
+                throw new InvalidOperationException($"{fileName} {args.FirstOrDefault()} failed with code {proc.ExitCode}.");
             return outp;
         }
     }

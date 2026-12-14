@@ -30,6 +30,7 @@ export default function NodeEditor({
     const [versions, setVersions] = useState([]);
     const [selectedVersion, setSelectedVersion] = useState(null);
     const [dirty, setDirty] = useState(false);
+    const [saving, setSaving] = useState(false);
     const [editingNode, setEditingNode] = useState(null);
 
     const {
@@ -85,16 +86,26 @@ export default function NodeEditor({
     }, [botId, enrichNode, setNodes, setEdges]);
 
     const handleSave = async () => {
-        if (!dirty) return;
-        if (!botId) {
-            const dto = await createBot({ name, telegramToken: token, adminId, schema: { nodes, edges } });
-            onCreated(dto);
-        } else {
-            await postSchema(botId, { nodes, edges });
-            await rebuildBot(botId, { name, telegramToken: token ,adminId});
-            onRebuilt();
+        if (!dirty || saving) return;
+        setSaving(true);
+        try {
+            if (!botId) {
+                const dto = await createBot({ name, telegramToken: token, adminId, schema: { nodes, edges } });
+                if (dto.status === 'Error') {
+                    alert('Бот сохранён, но сборка или запуск не удались. Подробности в логах API.');
+                }
+                onCreated(dto);
+            } else {
+                await postSchema(botId, { nodes, edges });
+                await rebuildBot(botId, { name, telegramToken: token, adminId });
+                onRebuilt();
+            }
+            setDirty(false);
+        } catch (e) {
+            alert('Не удалось сохранить или пересобрать бота: ' + e.message);
+        } finally {
+            setSaving(false);
         }
-        setDirty(false);
     };
 
     return (
@@ -113,7 +124,7 @@ export default function NodeEditor({
                     <input className="form-input" value={adminId} onChange={e => setadminId(e.target.value)} />
                 </label>
 
-                <button className="app-button sm" disabled={!dirty} onClick={handleSave}>💾 Сохранить</button>
+                <button className="app-button sm" disabled={!dirty || saving} onClick={handleSave}>{saving ? 'Сборка…' : '💾 Сохранить'}</button>
 
                 <h3>Версии схемы</h3>
                 <div style={{ margin: '0.5rem 0' }}>

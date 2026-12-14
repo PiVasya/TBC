@@ -88,10 +88,17 @@ namespace tbc.Controllers
         [HttpPost("{id:int}/rebuild")]
         public async Task<IActionResult> Rebuild(int id, [FromBody] UpdateBotRequest req)
         {
-            var dto = await _botService.RebuildAsync(id, req);
-            return dto is null
-                ? NotFound(new { error = $"Bot with id={id} not found or failed to rebuild" })
-                : Ok(dto);
+            try
+            {
+                var dto = await _botService.RebuildAsync(id, req);
+                return dto is null
+                    ? NotFound(new { error = $"Bot with id={id} not found" })
+                    : Ok(dto);
+            }
+            catch (BotDeploymentException ex)
+            {
+                return StatusCode(500, new { error = ex.Message });
+            }
         }
     }
 }
