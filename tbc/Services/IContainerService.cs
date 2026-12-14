@@ -12,5 +12,11 @@ namespace tbc.Services
         Task<bool> RemoveContainerAsync(string id);
         Task StopAndRemoveBotAsync(int botId, string id);
 
+        // Internal deployment operations (not exposed by ContainersController).
+        Task<BotDeploymentContainer?> InspectRegisteredContainerAsync(int botId, string id);
+        Task StopDeploymentContainerAsync(BotDeploymentContainer container);
+        Task StartDeploymentContainerAsync(BotDeploymentContainer container);
+        Task RemoveDeploymentContainerAsync(BotDeploymentContainer container, bool force);
+
     }
 }

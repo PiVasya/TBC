@@ -16,6 +16,9 @@ namespace tbc.Services
         private readonly DockerClient _client;
         private readonly AppDbContext _db;
         private readonly DockerResourceIdentity _identity;
+        // A legacy container may be retired after its registration moves to the
+        // replacement, but only if this scoped service verified it beforehand.
+        private readonly HashSet<BotDeploymentContainer> _verifiedLegacyContainers = new();
 
         public ContainerService(AppDbContext db, DockerResourceIdentity identity)
         {
@@ -97,6 +100,96 @@ namespace tbc.Services
             catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
             {
                 // The exact registered container is already absent; cleanup is idempotent.
+            }
+        }
+
+        public async Task<BotDeploymentContainer?> InspectRegisteredContainerAsync(int botId, string id)
+        {
+            if (await GetRegisteredBotIdAsync(id) != botId)
+                throw new InvalidOperationException("Container is not uniquely registered to this bot.");
+
+            try
+            {
+                var inspected = await _client.Containers.InspectContainerAsync(id);
+                var labels = inspected.Config?.Labels;
+                if (inspected.ID != id || inspected.Config is null ||
+                    !_identity.MatchesRegisteredContainer(labels, botId))
+                    throw new InvalidOperationException("Container ownership check failed.");
+
+                int? schemaId = labels is not null &&
+                    labels.TryGetValue(DockerResourceIdentity.VersionLabel, out var version)
+                    ? int.Parse(version, System.Globalization.CultureInfo.InvariantCulture) : null;
+                var container = new BotDeploymentContainer(botId, id, schemaId, inspected.State?.Running == true);
+                if (schemaId is null)
+                    _verifiedLegacyContainers.Add(container);
+                return container;
+            }
+            catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+            {
+                // A stale registration does not prevent deployment of a new version.
+                return null;
+            }
+        }
+
+        // New containers are not yet registered. Retired containers are no longer
+        // registered. In both cases require their exact ID and expected ownership.
+        private async Task VerifyDeploymentContainerAsync(BotDeploymentContainer container)
+        {
+            if (!DockerResourceIdentity.IsFullContainerId(container.ContainerId) || container.BotId <= 0)
+                throw new InvalidOperationException("Invalid deployment container reference.");
+            if (await _db.BotInstances.AsNoTracking().AnyAsync(b =>
+                b.ContainerId == container.ContainerId && b.Id != container.BotId))
+                throw new InvalidOperationException("Deployment container belongs to another bot registration.");
+
+            var inspected = await _client.Containers.InspectContainerAsync(container.ContainerId);
+            var labels = inspected.Config?.Labels;
+            if (inspected.ID != container.ContainerId || inspected.Config is null)
+                throw new InvalidOperationException("Deployment container ID check failed.");
+
+            if (container.SchemaId is int schemaId)
+            {
+                var expected = _identity.CreateLabels(container.BotId, schemaId);
+                if (labels is null || !expected.All(label =>
+                    labels.TryGetValue(label.Key, out var value) && value == label.Value))
+                    throw new InvalidOperationException("Deployment container labels do not match.");
+            }
+            else if (!_verifiedLegacyContainers.Contains(container) ||
+                !_identity.AllowLegacyContainers ||
+                (labels is not null && labels.Keys.Any(key => key.StartsWith("tbc.", StringComparison.Ordinal))))
+            {
+                throw new InvalidOperationException("Legacy deployment container was not verified.");
+            }
+        }
+
+        public async Task StopDeploymentContainerAsync(BotDeploymentContainer container)
+        {
+            await VerifyDeploymentContainerAsync(container);
+            Console.WriteLine($"[ContainerService] Stopping deployment container {container.ContainerId}");
+            await _client.Containers.StopContainerAsync(container.ContainerId,
+                new ContainerStopParameters { WaitBeforeKillSeconds = 10 });
+        }
+
+        public async Task StartDeploymentContainerAsync(BotDeploymentContainer container)
+        {
+            await VerifyDeploymentContainerAsync(container);
+            Console.WriteLine($"[ContainerService] Starting deployment container {container.ContainerId}");
+            // Docker.DotNet returns false for an already started container (HTTP 304).
+            // This is also a successful outcome when restoring the previous version.
+            await _client.Containers.StartContainerAsync(container.ContainerId, new ContainerStartParameters());
+        }
+
+        public async Task RemoveDeploymentContainerAsync(BotDeploymentContainer container, bool force)
+        {
+            try
+            {
+                await VerifyDeploymentContainerAsync(container);
+                Console.WriteLine($"[ContainerService] Removing deployment container {container.ContainerId}, force={force}");
+                await _client.Containers.RemoveContainerAsync(container.ContainerId,
+                    new ContainerRemoveParameters { Force = force });
+            }
+            catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+            {
+                // Already gone. In particular, rollback may safely start the old bot.
             }
         }
 

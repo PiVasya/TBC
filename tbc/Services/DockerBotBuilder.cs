@@ -65,20 +65,32 @@ namespace tbc.Services
             }
         }
 
-        // Start a container only after the caller has completed the build stage.
-        public async Task<string> RunBotAsync(BuiltBotImage image)
+        // Create without starting: the previous bot can still receive Telegram updates.
+        public async Task<BotDeploymentContainer> CreateContainerAsync(BuiltBotImage image)
         {
             var labels = CreateLabelArguments(image.BotId, image.SchemaId);
-            Console.WriteLine($"[DockerBotBuilder] Running image {image.ImageTag} in network '{_networkName}'...");
-            var runOut = await RunProcessOrThrow("docker", new[] { "run", "-d" }.Concat(labels)
+            Console.WriteLine($"[DockerBotBuilder] Creating container {image.ContainerName} in network '{_networkName}'...");
+            var output = await RunProcessOrThrow("docker", new[] { "create" }.Concat(labels)
                 .Concat(new[] { "--name", image.ContainerName, "--network", _networkName, image.ImageTag }));
-            var containerId = runOut.Trim();
+            var containerId = output.Trim();
             if (!DockerResourceIdentity.IsFullContainerId(containerId))
                 throw new InvalidOperationException("Docker did not return a full container ID.");
 
-            Console.WriteLine($"[DockerBotBuilder] New container ID: {containerId}");
-            return containerId;
+            Console.WriteLine($"[DockerBotBuilder] Prepared container ID: {containerId}");
+            return new BotDeploymentContainer(image.BotId, containerId, image.SchemaId, false);
         }
+
+        public Task<BotDeploymentContainer?> InspectRegisteredContainerAsync(int botId, string containerId) =>
+            _containers.InspectRegisteredContainerAsync(botId, containerId);
+
+        public Task StopContainerAsync(BotDeploymentContainer container) =>
+            _containers.StopDeploymentContainerAsync(container);
+
+        public Task StartContainerAsync(BotDeploymentContainer container) =>
+            _containers.StartDeploymentContainerAsync(container);
+
+        public Task RemoveContainerAsync(BotDeploymentContainer container, bool force) =>
+            _containers.RemoveDeploymentContainerAsync(container, force);
 
         public Task StopAndRemoveBot(int botId, string containerId) =>
             _containers.StopAndRemoveBotAsync(botId, containerId);

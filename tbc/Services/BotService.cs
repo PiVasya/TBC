@@ -219,43 +219,50 @@ namespace tbc.Services
                 return "Bot generation or image build failed; the previous container was not changed. See API logs.";
             }
 
-            // Commit point for this stage: the new image is ready. Only now may we
-            // stop/remove the old container. Rollback after a launch failure is a later patch.
-            if (!string.IsNullOrEmpty(oldId))
-            {
-                try
-                {
-                    Console.WriteLine($"[BotService] Build succeeded. Removing old container: {oldId}");
-                    await _builder.StopAndRemoveBot(bot.Id, oldId);
-                }
-                catch (Exception ex)
-                {
-                    // Preserve registration and do not start a duplicate if removal failed.
-                    Console.WriteLine($"[BotService] ERROR: StopAndRemove failed: {ex.Message}");
-                    bot.Status = "Error";
-                    await _db.SaveChangesAsync();
-                    return "New image built, but the previous container could not be removed. See API logs.";
-                }
-
-                bot.ContainerId = null;
-                bot.Status = "Stopped";
-                await _db.SaveChangesAsync();
-            }
-
-            string newId;
+            // The new image is ready. Create a stopped replacement before touching
+            // the active container; keep the latter until the new ID is committed.
+            BotDeploymentContainer? previous = null;
+            BotDeploymentContainer candidate;
+            var oldValues = _db.Entry(bot).CurrentValues.Clone();
             try
             {
-                newId = await _builder.RunBotAsync(image);
+                if (!string.IsNullOrEmpty(oldId))
+                    previous = await _builder.InspectRegisteredContainerAsync(bot.Id, oldId);
+                candidate = await _builder.CreateContainerAsync(image);
             }
             catch (Exception ex)
             {
-                bot.Status = "Error";
-                await _db.SaveChangesAsync();
-                Console.WriteLine($"[BotService] ERROR: New container launch failed: {ex.Message}");
-                return "New image built, but container launch failed. See API logs.";
+                Console.WriteLine($"[BotService] ERROR: Container preparation failed for BotId={bot.Id}: {ex.Message}");
+                if (string.IsNullOrEmpty(oldId))
+                {
+                    bot.Status = "Error";
+                    await _db.SaveChangesAsync();
+                }
+                return "Container preparation failed; the previous container was not stopped. See API logs.";
             }
 
-            bot.ContainerId = newId;
+            try
+            {
+                if (previous is { WasRunning: true })
+                    await _builder.StopContainerAsync(previous);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[BotService] ERROR: Previous container stop failed: {ex.Message}");
+                return await RollbackAsync(bot, previous, candidate, "Previous container stop failed.");
+            }
+
+            try
+            {
+                await _builder.StartContainerAsync(candidate);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[BotService] ERROR: New container launch failed: {ex.Message}");
+                return await RollbackAsync(bot, previous, candidate, "New container launch failed.");
+            }
+
+            bot.ContainerId = candidate.ContainerId;
             bot.Status = "Running";
             if (settings is not null)
             {
@@ -263,9 +270,96 @@ namespace tbc.Services
                 bot.Token = settings.TelegramToken;
                 bot.AdminId = settings.AdminId;
             }
-            await _db.SaveChangesAsync();
-            Console.WriteLine($"[BotService] === New container registered: {newId} ===");
+
+            try
+            {
+                await _db.SaveChangesAsync();
+            }
+            catch (Exception ex)
+            {
+                // A connection failure can happen after PostgreSQL commits. Do not
+                // destroy the candidate until we know which ID was committed.
+                Console.WriteLine($"[BotService] ERROR: Could not confirm new registration: {ex.Message}");
+                try
+                {
+                    var persisted = await _db.BotInstances.AsNoTracking()
+                        .Where(b => b.Id == bot.Id).Select(b => new { b.ContainerId }).SingleOrDefaultAsync();
+                    if (persisted is not null && persisted.ContainerId == oldId)
+                    {
+                        _db.Entry(bot).CurrentValues.SetValues(oldValues);
+                        _db.Entry(bot).State = EntityState.Unchanged;
+                        return await RollbackAsync(bot, previous, candidate, "New container registration failed.");
+                    }
+                    if (persisted is null || persisted.ContainerId != candidate.ContainerId)
+                        return "Container registration is uncertain; previous container retained. See API logs.";
+                    // The save committed despite the reported failure. Accept the
+                    // current values explicitly rather than reverting tracked settings.
+                    _db.Entry(bot).OriginalValues.SetValues(_db.Entry(bot).CurrentValues);
+                    _db.Entry(bot).State = EntityState.Unchanged;
+                }
+                catch (Exception verificationError)
+                {
+                    Console.WriteLine($"[BotService] ERROR: Registration/rollback could not be confirmed: {verificationError.Message}");
+                    return "Container registration or rollback is uncertain; inspect Docker and PostgreSQL. See API logs.";
+                }
+            }
+
+            Console.WriteLine($"[BotService] === New container registered: {candidate.ContainerId} ===");
+            // Cleanup is intentionally after the database commit. If removal
+            // fails, keep the new registration and report the leftover in logs.
+            if (previous is not null)
+            {
+                try { await _builder.RemoveContainerAsync(previous, force: false); }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[BotService] WARNING: Retired container {previous.ContainerId} cleanup failed: {ex.Message}");
+                }
+            }
             return null;
+        }
+
+        private async Task<string> RollbackAsync(BotInstance bot, BotDeploymentContainer? previous,
+            BotDeploymentContainer candidate, string reason)
+        {
+            // A failed start can still leave a running container (for example if
+            // the Docker response was lost). Never restart the previous version
+            // unless removal of the replacement has been confirmed.
+            try
+            {
+                await _builder.RemoveContainerAsync(candidate, force: true);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[BotService] ERROR: Rollback blocked; candidate {candidate.ContainerId} could not be removed: {ex.Message}");
+                bot.Status = "Error";
+                await _db.SaveChangesAsync();
+                return reason + " Rollback blocked: replacement cleanup failed. Previous registration retained. See API logs.";
+            }
+
+            if (previous is { WasRunning: true })
+            {
+                try
+                {
+                    await _builder.StartContainerAsync(previous);
+                    bot.Status = "Running";
+                    await _db.SaveChangesAsync();
+                    Console.WriteLine($"[BotService] Restored previous container {previous.ContainerId}");
+                    return reason + " Previous container restored. See API logs.";
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[BotService] ERROR: Rollback could not restore {previous.ContainerId}: {ex.Message}");
+                    bot.Status = "Error";
+                    await _db.SaveChangesAsync();
+                    return reason + " Previous container could not be restored; its registration was retained. See API logs.";
+                }
+            }
+
+            // Never turn a previously stopped container into a running one as a
+            // side effect of a failed deployment. Keep its original registration.
+            bot.Status = previous is null ? "Error" : "Stopped";
+            await _db.SaveChangesAsync();
+            return reason + " Replacement removed; no previously running container to restore. See API logs.";
         }
     }
 
