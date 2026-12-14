@@ -1,6 +1,5 @@
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
-using Npgsql.Replication.PgOutput.Messages;
 using tbc.Services;
 
 
@@ -22,7 +21,9 @@ namespace tbc.Controllers
         [HttpPost("{id}/start")]
         public async Task<IActionResult> Start(string id)
         {
-            await _svc.StartContainerAsync(id);
+            if (!await _svc.StartContainerAsync(id))
+                return NotFound(new { error = "Bot container not found" });
+
             return NoContent();
         }
 
@@ -30,7 +31,9 @@ namespace tbc.Controllers
         [HttpPost("{id}/stop")]
         public async Task<IActionResult> Stop(string id)
         {
-            await _svc.StopContainerAsync(id);
+            if (!await _svc.StopContainerAsync(id))
+                return NotFound(new { error = "Bot container not found" });
+
             return NoContent();
         }
 
@@ -38,7 +41,9 @@ namespace tbc.Controllers
         [HttpDelete("{id}")]
         public async Task<IActionResult> Delete(string id)
         {
-            await _svc.RemoveContainerAsync(id);
+            if (!await _svc.RemoveContainerAsync(id))
+                return NotFound(new { error = "Bot container not found" });
+
             return NoContent();
         }
     }

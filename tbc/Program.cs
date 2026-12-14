@@ -22,7 +22,7 @@ builder.Services.AddDbContext<AppDbContext>(options =>
 // 3) Контроллеры и ваши сервисы
 builder.Services.AddControllers();
 builder.Services.AddSingleton<IDockerBotBuilder, DockerBotBuilder>();
-builder.Services.AddSingleton<IContainerService, ContainerService>();
+builder.Services.AddScoped<IContainerService, ContainerService>();
 builder.Services.AddScoped<IBotService, BotService>();
 
 builder.WebHost.UseUrls("http://0.0.0.0:80");

@@ -7,9 +7,9 @@ namespace tbc.Services
     public interface IContainerService
     {
         Task<IEnumerable<ContainerDto>> GetContainersAsync();
-        Task StartContainerAsync(string id);
-        Task StopContainerAsync(string id);
-        Task RemoveContainerAsync(string id);
+        Task<bool> StartContainerAsync(string id);
+        Task<bool> StopContainerAsync(string id);
+        Task<bool> RemoveContainerAsync(string id);
 
     }
 }
