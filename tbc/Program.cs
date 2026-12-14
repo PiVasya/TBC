@@ -21,7 +21,8 @@ builder.Services.AddDbContext<AppDbContext>(options =>
 
 // 3) Контроллеры и ваши сервисы
 builder.Services.AddControllers();
-builder.Services.AddSingleton<IDockerBotBuilder, DockerBotBuilder>();
+builder.Services.AddSingleton<DockerResourceIdentity>();
+builder.Services.AddScoped<IDockerBotBuilder, DockerBotBuilder>();
 builder.Services.AddScoped<IContainerService, ContainerService>();
 builder.Services.AddScoped<IBotService, BotService>();
 

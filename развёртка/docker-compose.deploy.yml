@@ -8,6 +8,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       - DOCKER_HOST=unix:///var/run/docker.sock
+      - COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME:-tbc}
+      - TBC_ALLOW_LEGACY_CONTAINERS=${TBC_ALLOW_LEGACY_CONTAINERS:-true}
       - ASPNETCORE_ENVIRONMENT=Production
       - ConnectionStrings__Default=Host=db;Port=5432;Database=tbcdb;Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD}
     ports:

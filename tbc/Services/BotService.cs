@@ -92,8 +92,12 @@ namespace tbc.Services
 
             if (!string.IsNullOrEmpty(bot.ContainerId))
             {
-                try { await _builder.StopAndRemoveBot(bot.ContainerId); }
-                catch { /* логируем */ }
+                try { await _builder.StopAndRemoveBot(bot.Id, bot.ContainerId); }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[BotService] Delete refused or failed for BotId={bot.Id}: {ex.Message}");
+                    return false;
+                }
             }
 
             _db.BotInstances.Remove(bot);
@@ -108,14 +112,15 @@ namespace tbc.Services
 
             try
             {
-                await _builder.StopAndRemoveBot(bot.ContainerId);
+                await _builder.StopAndRemoveBot(bot.Id, bot.ContainerId);
                 bot.Status = "Stopped";
                 bot.ContainerId = null;
                 await _db.SaveChangesAsync();
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
+                Console.WriteLine($"[BotService] Stop refused or failed for BotId={bot.Id}: {ex.Message}");
                 return false;
             }
         }
@@ -163,8 +168,16 @@ namespace tbc.Services
             if (!string.IsNullOrEmpty(bot.ContainerId))
             {
                 Console.WriteLine($"[BotService] Stopping old container: {bot.ContainerId}");
-                try { await _builder.StopAndRemoveBot(bot.ContainerId); }
-                catch (Exception ex) { Console.WriteLine($"[BotService] WARNING: StopAndRemove failed: {ex.Message}"); }
+                try { await _builder.StopAndRemoveBot(bot.Id, bot.ContainerId); }
+                catch (Exception ex)
+                {
+                    // Do not discard the registration or start a duplicate bot
+                    // if the old container could not be safely removed.
+                    Console.WriteLine($"[BotService] ERROR: StopAndRemove failed: {ex.Message}");
+                    bot.Status = "Error";
+                    await _db.SaveChangesAsync();
+                    return;
+                }
                 bot.ContainerId = null;
             }
 
@@ -174,14 +187,16 @@ namespace tbc.Services
             Console.WriteLine($"[BotService] Status set to '{initialStatus}' in DB");
 
             // 3) загрузить схему
-            var schemaJson = await _db.BotSchemas
+            var schema = await _db.BotSchemas
                 .AsNoTracking()
                 .Where(s => s.BotInstanceId == bot.Id)
                 .OrderByDescending(s => s.CreatedAt)
-                .Select(s => s.Content)
+                .ThenByDescending(s => s.Id)
+                .Select(s => new { s.Id, s.Content })
                 .FirstOrDefaultAsync()
                 ?? throw new InvalidOperationException("Schema not found");
-            Console.WriteLine($"[BotService] Loaded schema JSON length={schemaJson.Length}");
+            var schemaJson = schema.Content;
+            Console.WriteLine($"[BotService] Loaded schema ID={schema.Id}, JSON length={schemaJson.Length}");
 
             // 4) очистить схему
             var root = JToken.Parse(schemaJson);
@@ -220,6 +235,8 @@ namespace tbc.Services
             {
                 Console.WriteLine($"[BotService] Invoking DockerBotBuilder.CreateAndRunBot...");
                 var newId = await _builder.CreateAndRunBot(
+                    botId: bot.Id,
+                    schemaId: schema.Id,
                     botCode: generatedCode,
                     botProj: generatedProj,
                     botDocker: generatedDocker);

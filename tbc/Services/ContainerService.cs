@@ -15,10 +15,12 @@ namespace tbc.Services
     {
         private readonly DockerClient _client;
         private readonly AppDbContext _db;
+        private readonly DockerResourceIdentity _identity;
 
-        public ContainerService(AppDbContext db)
+        public ContainerService(AppDbContext db, DockerResourceIdentity identity)
         {
             _db = db;
+            _identity = identity;
 
             var dockerUri = Environment.OSVersion.Platform == PlatformID.Win32NT
                 ? new Uri("npipe://./pipe/docker_engine")
@@ -29,22 +31,26 @@ namespace tbc.Services
 
         public async Task<IEnumerable<ContainerDto>> GetContainersAsync()
         {
-            // До введения Docker-меток реестр ботов является списком
-            // разрешённых контейнеров. Имена и короткие ID не допускаются.
-            var ids = await _db.BotInstances.AsNoTracking()
+            var registrations = await _db.BotInstances.AsNoTracking()
                 .Where(b => b.ContainerId != null)
-                .Select(b => b.ContainerId!)
+                .Select(b => new { b.Id, ContainerId = b.ContainerId! })
                 .ToListAsync();
-            var registeredIds = ids.Where(IsFullContainerId)
-                .ToHashSet(StringComparer.Ordinal);
 
-            if (registeredIds.Count == 0)
+            // Ambiguous registrations must not authorize any operation.
+            var registeredBots = registrations
+                .Where(b => DockerResourceIdentity.IsFullContainerId(b.ContainerId))
+                .GroupBy(b => b.ContainerId, StringComparer.Ordinal)
+                .Where(g => g.Count() == 1)
+                .ToDictionary(g => g.Key, g => g.Single().Id, StringComparer.Ordinal);
+
+            if (registeredBots.Count == 0)
                 return Array.Empty<ContainerDto>();
 
             var list = await _client.Containers.ListContainersAsync(
                 new ContainersListParameters { All = true });
 
-            return list.Where(c => registeredIds.Contains(c.ID))
+            return list.Where(c => registeredBots.TryGetValue(c.ID, out var botId)
+                    && _identity.MatchesRegisteredContainer(c.Labels, botId))
                 .Select(c => new ContainerDto
                 {
                     Id = c.ID,
@@ -70,21 +76,39 @@ namespace tbc.Services
                 _client.Containers.RemoveContainerAsync(id,
                     new ContainerRemoveParameters { Force = true }));
 
-        private async Task<bool> ExecuteIfRegisteredAsync(string id, Func<Task> operation)
+        // Used by BotService through DockerBotBuilder, so lifecycle operations
+        // cannot bypass the registry and ownership checks of the container API.
+        public async Task StopAndRemoveBotAsync(int botId, string id)
         {
-            if (!IsFullContainerId(id) || !await _db.BotInstances.AsNoTracking()
-                    .AnyAsync(b => b.ContainerId == id))
-            {
-                // Не обращаемся к Docker для незарегистрированных ID.
-                return false;
-            }
+            if (await GetRegisteredBotIdAsync(id) != botId)
+                throw new InvalidOperationException("Container is not uniquely registered to this bot.");
 
             try
             {
-                // Docker принимает не только ID, но и имена контейнеров.
-                // Проверяем, что найден именно зарегистрированный контейнер.
-                var container = await _client.Containers.InspectContainerAsync(id);
-                if (!string.Equals(container.ID, id, StringComparison.Ordinal))
+                if (!await MatchesDockerContainerAsync(id, botId))
+                    throw new InvalidOperationException("Container ownership check failed.");
+
+                await _client.Containers.StopContainerAsync(id, new ContainerStopParameters
+                {
+                    WaitBeforeKillSeconds = 10
+                });
+                await _client.Containers.RemoveContainerAsync(id, new ContainerRemoveParameters());
+            }
+            catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+            {
+                // The exact registered container is already absent; cleanup is idempotent.
+            }
+        }
+
+        private async Task<bool> ExecuteIfRegisteredAsync(string id, Func<Task> operation)
+        {
+            var botId = await GetRegisteredBotIdAsync(id);
+            if (botId is null)
+                return false;
+
+            try
+            {
+                if (!await MatchesDockerContainerAsync(id, botId.Value))
                     return false;
 
                 await operation();
@@ -92,14 +116,32 @@ namespace tbc.Services
             }
             catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
             {
-                // Зарегистрированный контейнер мог быть уже удалён.
                 return false;
             }
         }
 
-        private static bool IsFullContainerId(string? id) =>
-            id is { Length: 64 } && id.All(c =>
-                (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+        private async Task<int?> GetRegisteredBotIdAsync(string id)
+        {
+            if (!DockerResourceIdentity.IsFullContainerId(id))
+                return null;
+
+            var botIds = await _db.BotInstances.AsNoTracking()
+                .Where(b => b.ContainerId == id)
+                .Select(b => b.Id)
+                .Take(2)
+                .ToListAsync();
+            return botIds.Count == 1 ? botIds[0] : null;
+        }
+
+        private async Task<bool> MatchesDockerContainerAsync(string id, int botId)
+        {
+            // Docker accepts names and prefixes as well as IDs. Never act on
+            // a name that happens to look like a full container ID.
+            var container = await _client.Containers.InspectContainerAsync(id);
+            return string.Equals(container.ID, id, StringComparison.Ordinal)
+                && container.Config is not null
+                && _identity.MatchesRegisteredContainer(container.Config.Labels, botId);
+        }
 
         public void Dispose() => _client.Dispose();
     }

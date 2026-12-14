@@ -10,24 +10,31 @@ namespace tbc.Services
     {
         private readonly string _tmplDir;
         private readonly string _networkName;
+        private readonly DockerResourceIdentity _identity;
+        private readonly IContainerService _containers;
 
-        public DockerBotBuilder(IWebHostEnvironment env)
+        public DockerBotBuilder(IWebHostEnvironment env, DockerResourceIdentity identity,
+                                IContainerService containers)
         {
             _tmplDir = Path.Combine(env.ContentRootPath, "Templates");
             Console.WriteLine($"[DockerBotBuilder] Templates directory: {_tmplDir}");
 
-            var composeProject =
-                Environment.GetEnvironmentVariable("COMPOSE_PROJECT_NAME")
-                ?? "tbc";
-            _networkName = $"{composeProject}_default";
+            _identity = identity;
+            _containers = containers;
+            _networkName = identity.NetworkName;
             Console.WriteLine($"[DockerBotBuilder] Using compose network: {_networkName}");
         }
 
         public async Task<string> CreateAndRunBot(
+            int botId,
+            int schemaId,
             string botCode,
             string botProj,
             string botDocker)
         {
+            var labels = _identity.CreateLabels(botId, schemaId);
+            // The project name is validated and all other label values are numeric.
+            var labelArguments = string.Join(" ", labels.Select(label => $"--label {label.Key}={label.Value}"));
 
             // 1) Папка для проекта
             var folderName = "bot_" + Guid.NewGuid().ToString("N");
@@ -52,19 +59,22 @@ namespace tbc.Services
             Console.WriteLine($"[DockerBotBuilder] Wrote Dockerfile to {dfPath} (length={botDocker.Length})");
 
             // 5) Тэг образа
-            var imageTag = $"bot_{Guid.NewGuid():N}";
+            // The suffix distinguishes multiple builds of the same schema.
+            var buildId = Guid.NewGuid().ToString("N");
+            var imageTag = $"tbc-bot-{botId}:v{schemaId}-{buildId}";
+            var containerName = $"tbc-bot-{botId}-v{schemaId}-{buildId}";
             Console.WriteLine($"[DockerBotBuilder] Image tag = {imageTag}");
 
             // 6) Сборка Docker-образа
             Console.WriteLine($"[DockerBotBuilder] Building image…");
-            var buildOut = await RunProcessOrThrow("docker", $"build -t {imageTag} {basePath}");
+            var buildOut = await RunProcessOrThrow("docker", $"build {labelArguments} -t {imageTag} {basePath}");
             Console.WriteLine($"[DockerBotBuilder] Build output:\n{buildOut}");
 
             // 7) Запуск контейнера в сети Compose
             Console.WriteLine($"[DockerBotBuilder] Running container in network '{_networkName}'…");
             var runOut = await RunProcessOrThrow(
                 "docker",
-                $"run -d --name {imageTag} --network {_networkName} {imageTag}"
+                $"run -d {labelArguments} --name {containerName} --network {_networkName} {imageTag}"
             );
             var containerId = runOut.Trim();
             Console.WriteLine($"[DockerBotBuilder] Run output (containerId): {containerId}");
@@ -73,13 +83,8 @@ namespace tbc.Services
             return containerId;
         }
 
-        public async Task StopAndRemoveBot(string containerId)
-        {
-            Console.WriteLine($"[DockerBotBuilder] Stopping container {containerId}");
-            await RunProcessOrThrow("docker", $"stop {containerId}");
-            Console.WriteLine($"[DockerBotBuilder] Removing container {containerId}");
-            await RunProcessOrThrow("docker", $"rm {containerId}");
-        }
+        public Task StopAndRemoveBot(int botId, string containerId) =>
+            _containers.StopAndRemoveBotAsync(botId, containerId);
 
         private static async Task<string> RunProcessOrThrow(string fileName, string arguments)
         {

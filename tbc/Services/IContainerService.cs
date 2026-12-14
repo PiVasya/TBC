@@ -10,6 +10,7 @@ namespace tbc.Services
         Task<bool> StartContainerAsync(string id);
         Task<bool> StopContainerAsync(string id);
         Task<bool> RemoveContainerAsync(string id);
+        Task StopAndRemoveBotAsync(int botId, string id);
 
     }
 }

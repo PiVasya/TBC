@@ -6,11 +6,13 @@ namespace tbc.Services
     public interface IDockerBotBuilder
     {
         Task<string> CreateAndRunBot(
+            int botId,
+            int schemaId,
             string botCode,
             string botProj,
             string botDocker
         );
 
-        Task StopAndRemoveBot(string containerId);
+        Task StopAndRemoveBot(int botId, string containerId);
     }
 }
