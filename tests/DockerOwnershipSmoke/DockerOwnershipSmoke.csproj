@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../tbc/Services/DockerResourceIdentity.cs" Link="DockerResourceIdentity.cs" />
+    <Compile Include="../../tbc/Services/DockerCleanupPolicy.cs" Link="DockerCleanupPolicy.cs" />
   </ItemGroup>
 </Project>

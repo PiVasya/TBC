@@ -27,8 +27,10 @@ namespace tbc.Services
             string botProj,
             string botDocker)
         {
-            var labels = CreateLabelArguments(botId, schemaId);
             var buildId = Guid.NewGuid().ToString("N");
+            // A unique build label prevents identical rebuilds from sharing an image ID.
+            var labels = CreateLabelArguments(botId, schemaId)
+                .Concat(new[] { "--label", $"tbc.build.id={buildId}" });
             var imageTag = $"tbc-bot-{botId}:v{schemaId}-{buildId}";
             var containerName = $"tbc-bot-{botId}-v{schemaId}-{buildId}";
             var basePath = Path.Combine("/tmp", "bot_" + buildId);
@@ -46,9 +48,11 @@ namespace tbc.Services
                 Console.WriteLine("[DockerBotBuilder] Building image...");
                 await RunProcessOrThrow("docker", new[] { "build" }.Concat(labels)
                     .Concat(new[] { "-t", imageTag, basePath }));
+                // Resolve the tag once; later operations use the verified immutable image ID.
+                var imageId = await _containers.InspectBuiltImageAsync(imageTag, botId, schemaId, buildId);
                 Console.WriteLine($"[DockerBotBuilder] Image built: {imageTag}");
 
-                return new BuiltBotImage(botId, schemaId, imageTag, containerName);
+                return new BuiltBotImage(botId, schemaId, imageTag, containerName, imageId);
             }
             finally
             {
@@ -71,13 +75,13 @@ namespace tbc.Services
             var labels = CreateLabelArguments(image.BotId, image.SchemaId);
             Console.WriteLine($"[DockerBotBuilder] Creating container {image.ContainerName} in network '{_networkName}'...");
             var output = await RunProcessOrThrow("docker", new[] { "create" }.Concat(labels)
-                .Concat(new[] { "--name", image.ContainerName, "--network", _networkName, image.ImageTag }));
+                .Concat(new[] { "--name", image.ContainerName, "--network", _networkName, image.ImageId }));
             var containerId = output.Trim();
             if (!DockerResourceIdentity.IsFullContainerId(containerId))
                 throw new InvalidOperationException("Docker did not return a full container ID.");
 
             Console.WriteLine($"[DockerBotBuilder] Prepared container ID: {containerId}");
-            return new BotDeploymentContainer(image.BotId, containerId, image.SchemaId, false);
+            return new BotDeploymentContainer(image.BotId, containerId, image.SchemaId, false, image.ImageId);
         }
 
         public Task<BotDeploymentContainer?> InspectRegisteredContainerAsync(int botId, string containerId) =>
@@ -94,6 +98,9 @@ namespace tbc.Services
 
         public Task StopAndRemoveBot(int botId, string containerId) =>
             _containers.StopAndRemoveBotAsync(botId, containerId);
+
+        public Task CleanupBotResourcesAsync(int botId, BuiltBotImage? failedImage = null, bool deleted = false) =>
+            _containers.CleanupBotResourcesAsync(botId, failedImage, deleted);
 
         private IEnumerable<string> CreateLabelArguments(int botId, int schemaId) =>
             _identity.CreateLabels(botId, schemaId)

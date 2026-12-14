@@ -8,6 +8,9 @@ namespace tbc.Models.Entities
         public int Id { get; set; }
         public string Name { get; set; } = null!;
         public string? ContainerId { get; set; } = null!;
+        // Last two successfully registered deployments; survive Stop and API restart.
+        public string? CurrentImageId { get; set; }
+        public string? PreviousImageId { get; set; }
         public string Token { get; set; } = null!;
         public string AdminId { get; set; } = null!;
         public string Status { get; set; } = null!;

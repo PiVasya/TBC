@@ -61,7 +61,14 @@ namespace tbc.Services
             if (labels is null || !labels.Keys.Any(key => key.StartsWith("tbc.", StringComparison.Ordinal)))
                 return AllowLegacyContainers;
 
-            return labels.TryGetValue(ManagedLabel, out var managed) && managed == "true"
+            return MatchesOwnedResource(labels, botId);
+        }
+
+        // Automatic cleanup must NEVER use legacy compatibility.
+        public bool MatchesOwnedResource(IDictionary<string, string>? labels, int botId)
+        {
+            return botId > 0 && labels is not null
+                && labels.TryGetValue(ManagedLabel, out var managed) && managed == "true"
                 && labels.TryGetValue(InstanceLabel, out var instance) && instance == InstanceName
                 && labels.TryGetValue(BotIdLabel, out var owner) && owner == botId.ToString(CultureInfo.InvariantCulture)
                 && labels.TryGetValue(VersionLabel, out var version)

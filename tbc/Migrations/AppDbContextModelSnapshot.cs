@@ -40,8 +40,14 @@ namespace tbc.Migrations
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("CurrentImageId")
+                        .HasColumnType("text");
+
                     b.Property<string>("Name")
                         .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("PreviousImageId")
                         .HasColumnType("text");
 
                     b.Property<string>("Status")

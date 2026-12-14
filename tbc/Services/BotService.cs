@@ -20,13 +20,16 @@ namespace tbc.Services
         private readonly AppDbContext _db;
         private readonly IDockerBotBuilder _builder;
         private readonly string _templatesPath;
+        private readonly IBotOperationGate _gate;
 
         public BotService(AppDbContext db,
                           IDockerBotBuilder builder,
-                          IWebHostEnvironment env)
+                          IWebHostEnvironment env,
+                          IBotOperationGate gate)
         {
             _db = db;
             _builder = builder;
+            _gate = gate;
             _templatesPath = Path.Combine(env.ContentRootPath, "Templates");
         }
 
@@ -40,6 +43,9 @@ namespace tbc.Services
 
         public async Task<BotDto> CreateAsync(CreateBotRequest req)
         {
+            // Publish the bot and schema only after the operation gate is acquired.
+            // Other requests must not see a half-created bot without the gate.
+            await using var transaction = await _db.Database.BeginTransactionAsync();
             var bot = new BotInstance
             {
                 Name = req.Name,
@@ -51,6 +57,7 @@ namespace tbc.Services
             _db.BotInstances.Add(bot);
             await _db.SaveChangesAsync();  // bot.Id появился
 
+            await using var lease = await _gate.AcquireAsync(bot.Id);
             // 2) сохраняем схему
             _db.BotSchemas.Add(new BotSchema
             {
@@ -60,6 +67,8 @@ namespace tbc.Services
             });
             await _db.SaveChangesAsync();
 
+            await transaction.CommitAsync();
+
             // 3) стартуем контейнер
             await RestartContainerAsync(bot);
 
@@ -68,6 +77,7 @@ namespace tbc.Services
 
         public async Task<BotDto?> UpdateAsync(int id, UpdateBotRequest req)
         {
+            await using var lease = await _gate.AcquireAsync(id);
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null) return null;
 
@@ -87,6 +97,7 @@ namespace tbc.Services
 
         public async Task<bool> DeleteAsync(int id)
         {
+            await using var lease = await _gate.AcquireAsync(id);
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null) return false;
 
@@ -102,20 +113,27 @@ namespace tbc.Services
 
             _db.BotInstances.Remove(bot);
             await _db.SaveChangesAsync();
+            await TryCleanupAsync(id, deleted: true);
             return true;
         }
 
         public async Task<bool> StopAsync(int id)
         {
+            await using var lease = await _gate.AcquireAsync(id);
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null || string.IsNullOrEmpty(bot.ContainerId)) return false;
 
             try
             {
+                // Capture the image of bots deployed before the history migration.
+                var registered = await _builder.InspectRegisteredContainerAsync(bot.Id, bot.ContainerId);
                 await _builder.StopAndRemoveBot(bot.Id, bot.ContainerId);
+                if (DockerCleanupPolicy.IsFullImageId(registered?.ImageId))
+                    bot.CurrentImageId ??= registered!.ImageId;
                 bot.Status = "Stopped";
                 bot.ContainerId = null;
                 await _db.SaveChangesAsync();
+                await TryCleanupAsync(id);
                 return true;
             }
             catch (Exception ex)
@@ -127,6 +145,7 @@ namespace tbc.Services
 
         public async Task<bool> StartAsync(int id)
         {
+            await using var lease = await _gate.AcquireAsync(id);
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null) return false;
 
@@ -135,6 +154,7 @@ namespace tbc.Services
 
         public async Task<BotDto?> RebuildAsync(int id, UpdateBotRequest req)
         {
+            await using var lease = await _gate.AcquireAsync(id);
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null) return null;
 
@@ -238,6 +258,7 @@ namespace tbc.Services
                     bot.Status = "Error";
                     await _db.SaveChangesAsync();
                 }
+                await TryCleanupAsync(bot.Id, failedImage: image);
                 return "Container preparation failed; the previous container was not stopped. See API logs.";
             }
 
@@ -249,7 +270,7 @@ namespace tbc.Services
             catch (Exception ex)
             {
                 Console.WriteLine($"[BotService] ERROR: Previous container stop failed: {ex.Message}");
-                return await RollbackAsync(bot, previous, candidate, "Previous container stop failed.");
+                return await RollbackAsync(bot, previous, candidate, image, "Previous container stop failed.");
             }
 
             try
@@ -259,9 +280,15 @@ namespace tbc.Services
             catch (Exception ex)
             {
                 Console.WriteLine($"[BotService] ERROR: New container launch failed: {ex.Message}");
-                return await RollbackAsync(bot, previous, candidate, "New container launch failed.");
+                return await RollbackAsync(bot, previous, candidate, image, "New container launch failed.");
             }
 
+            // The image history is committed atomically with the new container ID.
+            var priorImageId = DockerCleanupPolicy.IsFullImageId(previous?.ImageId)
+                ? previous!.ImageId : bot.CurrentImageId;
+            if (DockerCleanupPolicy.IsFullImageId(priorImageId) && priorImageId != image.ImageId)
+                bot.PreviousImageId = priorImageId;
+            bot.CurrentImageId = image.ImageId;
             bot.ContainerId = candidate.ContainerId;
             bot.Status = "Running";
             if (settings is not null)
@@ -288,7 +315,7 @@ namespace tbc.Services
                     {
                         _db.Entry(bot).CurrentValues.SetValues(oldValues);
                         _db.Entry(bot).State = EntityState.Unchanged;
-                        return await RollbackAsync(bot, previous, candidate, "New container registration failed.");
+                        return await RollbackAsync(bot, previous, candidate, image, "New container registration failed.");
                     }
                     if (persisted is null || persisted.ContainerId != candidate.ContainerId)
                         return "Container registration is uncertain; previous container retained. See API logs.";
@@ -315,11 +342,21 @@ namespace tbc.Services
                     Console.WriteLine($"[BotService] WARNING: Retired container {previous.ContainerId} cleanup failed: {ex.Message}");
                 }
             }
+            await TryCleanupAsync(bot.Id);
             return null;
         }
 
+        private async Task TryCleanupAsync(int botId, BuiltBotImage? failedImage = null, bool deleted = false)
+        {
+            try { await _builder.CleanupBotResourcesAsync(botId, failedImage, deleted); }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[BotService] WARNING: Docker cleanup deferred for BotId={botId}: {ex.Message}");
+            }
+        }
+
         private async Task<string> RollbackAsync(BotInstance bot, BotDeploymentContainer? previous,
-            BotDeploymentContainer candidate, string reason)
+            BotDeploymentContainer candidate, BuiltBotImage image, string reason)
         {
             // A failed start can still leave a running container (for example if
             // the Docker response was lost). Never restart the previous version
@@ -336,30 +373,38 @@ namespace tbc.Services
                 return reason + " Rollback blocked: replacement cleanup failed. Previous registration retained. See API logs.";
             }
 
-            if (previous is { WasRunning: true })
+            try
             {
-                try
+                if (previous is { WasRunning: true })
                 {
-                    await _builder.StartContainerAsync(previous);
-                    bot.Status = "Running";
-                    await _db.SaveChangesAsync();
-                    Console.WriteLine($"[BotService] Restored previous container {previous.ContainerId}");
-                    return reason + " Previous container restored. See API logs.";
+                    try
+                    {
+                        await _builder.StartContainerAsync(previous);
+                        bot.Status = "Running";
+                        await _db.SaveChangesAsync();
+                        Console.WriteLine($"[BotService] Restored previous container {previous.ContainerId}");
+                        return reason + " Previous container restored. See API logs.";
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[BotService] ERROR: Rollback could not restore {previous.ContainerId}: {ex.Message}");
+                        bot.Status = "Error";
+                        await _db.SaveChangesAsync();
+                        return reason + " Previous container could not be restored; its registration was retained. See API logs.";
+                    }
                 }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[BotService] ERROR: Rollback could not restore {previous.ContainerId}: {ex.Message}");
-                    bot.Status = "Error";
-                    await _db.SaveChangesAsync();
-                    return reason + " Previous container could not be restored; its registration was retained. See API logs.";
-                }
-            }
 
-            // Never turn a previously stopped container into a running one as a
-            // side effect of a failed deployment. Keep its original registration.
-            bot.Status = previous is null ? "Error" : "Stopped";
-            await _db.SaveChangesAsync();
-            return reason + " Replacement removed; no previously running container to restore. See API logs.";
+                // Never turn a previously stopped container into a running one as a
+                // side effect of a failed deployment. Keep its original registration.
+                bot.Status = previous is null ? "Error" : "Stopped";
+                await _db.SaveChangesAsync();
+                return reason + " Replacement removed; no previously running container to restore. See API logs.";
+            }
+            finally
+            {
+                // Try to restore service before best-effort cleanup of the failed image.
+                await TryCleanupAsync(bot.Id, failedImage: image);
+            }
         }
     }
 

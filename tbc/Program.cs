@@ -22,6 +22,7 @@ builder.Services.AddDbContext<AppDbContext>(options =>
 // 3) Контроллеры и ваши сервисы
 builder.Services.AddControllers();
 builder.Services.AddSingleton<DockerResourceIdentity>();
+builder.Services.AddSingleton<IBotOperationGate, PostgresBotOperationGate>();
 builder.Services.AddScoped<IDockerBotBuilder, DockerBotBuilder>();
 builder.Services.AddScoped<IContainerService, ContainerService>();
 builder.Services.AddScoped<IBotService, BotService>();
@@ -82,6 +83,16 @@ app.UseStaticFiles();
 app.UseSpaStaticFiles();
 
 app.UseRouting();
+
+app.Use(async (context, next) =>
+{
+    try { await next(context); }
+    catch (BotOperationBusyException ex) when (!context.Response.HasStarted)
+    {
+        context.Response.StatusCode = StatusCodes.Status409Conflict;
+        await context.Response.WriteAsJsonAsync(new { error = ex.Message });
+    }
+});
 
 // (Если нужен) app.UseCors();
 

@@ -16,14 +16,16 @@ namespace tbc.Services
         private readonly DockerClient _client;
         private readonly AppDbContext _db;
         private readonly DockerResourceIdentity _identity;
+        private readonly IBotOperationGate _gate;
         // A legacy container may be retired after its registration moves to the
         // replacement, but only if this scoped service verified it beforehand.
         private readonly HashSet<BotDeploymentContainer> _verifiedLegacyContainers = new();
 
-        public ContainerService(AppDbContext db, DockerResourceIdentity identity)
+        public ContainerService(AppDbContext db, DockerResourceIdentity identity, IBotOperationGate gate)
         {
             _db = db;
             _identity = identity;
+            _gate = gate;
 
             var dockerUri = Environment.OSVersion.Platform == PlatformID.Win32NT
                 ? new Uri("npipe://./pipe/docker_engine")
@@ -119,7 +121,7 @@ namespace tbc.Services
                 int? schemaId = labels is not null &&
                     labels.TryGetValue(DockerResourceIdentity.VersionLabel, out var version)
                     ? int.Parse(version, System.Globalization.CultureInfo.InvariantCulture) : null;
-                var container = new BotDeploymentContainer(botId, id, schemaId, inspected.State?.Running == true);
+                var container = new BotDeploymentContainer(botId, id, schemaId, inspected.State?.Running == true, inspected.Image);
                 if (schemaId is null)
                     _verifiedLegacyContainers.Add(container);
                 return container;
@@ -199,6 +201,10 @@ namespace tbc.Services
             if (botId is null)
                 return false;
 
+            // Serialize direct container API mutations with deployments and cleanup.
+            await using var lease = await _gate.AcquireAsync(botId.Value);
+            if (await GetRegisteredBotIdAsync(id) != botId)
+                return false;
             try
             {
                 if (!await MatchesDockerContainerAsync(id, botId.Value))
@@ -235,6 +241,22 @@ namespace tbc.Services
                 && container.Config is not null
                 && _identity.MatchesRegisteredContainer(container.Config.Labels, botId);
         }
+
+        public async Task<string> InspectBuiltImageAsync(string tag, int botId, int schemaId, string buildId)
+        {
+            var image = await _client.Images.InspectImageAsync(tag);
+            var labels = image.Config?.Labels;
+            var expected = _identity.CreateLabels(botId, schemaId);
+            if (!DockerCleanupPolicy.IsFullImageId(image.ID) || labels is null ||
+                !expected.All(label => labels.TryGetValue(label.Key, out var value) && value == label.Value) ||
+                !labels.TryGetValue("tbc.build.id", out var actualBuildId) || actualBuildId != buildId ||
+                image.RepoTags?.Contains(tag, StringComparer.Ordinal) != true)
+                throw new InvalidOperationException("Built image identity could not be verified.");
+            return image.ID;
+        }
+
+        public Task CleanupBotResourcesAsync(int botId, BuiltBotImage? failedImage, bool deleted) =>
+            new DockerResourceCleanup(_client, _db, _identity).RunAsync(botId, failedImage, deleted);
 
         public void Dispose() => _client.Dispose();
     }

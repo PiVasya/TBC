@@ -17,6 +17,8 @@ namespace tbc.Services
         Task StopDeploymentContainerAsync(BotDeploymentContainer container);
         Task StartDeploymentContainerAsync(BotDeploymentContainer container);
         Task RemoveDeploymentContainerAsync(BotDeploymentContainer container, bool force);
+        Task<string> InspectBuiltImageAsync(string tag, int botId, int schemaId, string buildId);
+        Task CleanupBotResourcesAsync(int botId, BuiltBotImage? failedImage, bool deleted);
 
     }
 }
