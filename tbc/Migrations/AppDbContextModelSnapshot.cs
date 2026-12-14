@@ -22,6 +22,87 @@ namespace tbc.Migrations
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("tbc.Models.Entities.BotBuildJob", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<string>("AdminId")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<int>("BotId")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid?>("ClaimId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Error")
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)");
+
+                    b.Property<string>("FailedStage")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<DateTime?>("FinishedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<int>("SchemaId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("SchemaJson")
+                        .IsRequired()
+                        .HasColumnType("jsonb");
+
+                    b.Property<DateTime?>("StartedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("TelegramToken")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BotId")
+                        .IsUnique()
+                        .HasDatabaseName("UX_BotBuildJobs_ActiveBot")
+                        .HasFilter("\"Status\" IN ('Queued', 'Generating', 'Building', 'Deploying')");
+
+                    b.HasIndex("BotId", "CreatedAt");
+
+                    b.HasIndex("Status", "CreatedAt", "Id");
+
+                    b.ToTable("BotBuildJobs", t =>
+                        {
+                            t.HasCheckConstraint("CK_BotBuildJobs_Kind", "\"Kind\" IN ('Create', 'Start', 'Rebuild')");
+                            t.HasCheckConstraint("CK_BotBuildJobs_Status", "\"Status\" IN ('Queued', 'Generating', 'Building', 'Deploying', 'Completed', 'Failed', 'Cancelled')");
+                        });
+                });
+
             modelBuilder.Entity("tbc.Models.Entities.BotInstance", b =>
                 {
                     b.Property<int>("Id")
@@ -193,6 +274,15 @@ namespace tbc.Migrations
                     b.HasIndex("BotId");
 
                     b.ToTable("PollSessions");
+                });
+
+            modelBuilder.Entity("tbc.Models.Entities.BotBuildJob", b =>
+                {
+                    b.HasOne("tbc.Models.Entities.BotInstance", null)
+                        .WithMany()
+                        .HasForeignKey("BotId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("tbc.Models.Entities.BotMessage", b =>

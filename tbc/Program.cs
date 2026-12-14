@@ -26,6 +26,7 @@ builder.Services.AddSingleton<IBotOperationGate, PostgresBotOperationGate>();
 builder.Services.AddScoped<IDockerBotBuilder, DockerBotBuilder>();
 builder.Services.AddScoped<IContainerService, ContainerService>();
 builder.Services.AddScoped<IBotService, BotService>();
+builder.Services.AddScoped<BotBuildQueue>();
 
 builder.WebHost.UseUrls("http://0.0.0.0:80");
 
