@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Data.Sqlite;
 
 namespace GeneratedBot.Web;
@@ -19,13 +20,15 @@ namespace GeneratedBot.Web;
 internal static class BotDashboard
 {
     internal static WebApplication Create(string path, int botId, int schemaId, string instance,
-        Func<CancellationToken, Task>? polling = null, int port = 8080, bool loopback = false, BotJournal? journal = null)
+        Func<CancellationToken, Task>? polling = null, int port = 8080, bool loopback = false, BotJournal? journal = null, string? standaloneAccess = null)
     {
         if (string.IsNullOrWhiteSpace(instance)) throw new InvalidOperationException("Web route identity is missing.");
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
             Args = Array.Empty<string>(), ContentRootPath = AppContext.BaseDirectory
         });
+        if (standaloneAccess is not null)
+            builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
         builder.WebHost.ConfigureKestrel(options =>
         {
             options.AddServerHeader = false;
@@ -40,11 +43,38 @@ internal static class BotDashboard
         var maintenance = new SemaphoreSlim(1, 1);
         app.Use(async (context, next) =>
         {
-            // Fixed routing identity, not authentication. No bot port is published.
-            if (context.Request.Headers["X-TBC-Instance"].Count != 1 ||
-                !string.Equals(context.Request.Headers["X-TBC-Instance"].ToString(), instance, StringComparison.Ordinal))
-            { context.Response.StatusCode = 404; return; }
-            context.Response.Headers["X-TBC-Instance"] = instance;
+            if (standaloneAccess is null)
+            {
+                // The hosted route is unchanged. No bot port is published.
+                if (context.Request.Headers["X-TBC-Instance"].Count != 1 ||
+                    !string.Equals(context.Request.Headers["X-TBC-Instance"].ToString(), instance, StringComparison.Ordinal))
+                { context.Response.StatusCode = 404; return; }
+                context.Response.Headers["X-TBC-Instance"] = instance;
+            }
+            else
+            {
+                // Standalone builds have no central proxy. Require an unpredictable
+                // per-run browser capability; deny DNS rebinding and cross-origin access.
+                if (context.Request.Host.Host is not ("127.0.0.1" or "localhost"))
+                { context.Response.StatusCode = 403; return; }
+                var cookieName = "tbc_" + instance;
+                context.Response.Headers["Cache-Control"] = "no-store";
+                context.Response.Headers["Referrer-Policy"] = "no-referrer";
+                if (HttpMethods.IsGet(context.Request.Method) && context.Request.Path == "/" &&
+                    context.Request.Query.TryGetValue("access", out var access) && access.Count == 1 &&
+                    SecretEquals(access.ToString(), standaloneAccess))
+                {
+                    context.Response.Cookies.Append(cookieName, standaloneAccess, new CookieOptions
+                    { HttpOnly = true, SameSite = SameSiteMode.Strict, IsEssential = true, Path = "/" });
+                    context.Response.Redirect("/");
+                    return;
+                }
+                if (!context.Request.Cookies.TryGetValue(cookieName, out var cookie) || !SecretEquals(cookie, standaloneAccess))
+                { context.Response.StatusCode = 403; return; }
+                if (context.Request.Headers.TryGetValue("Origin", out var origin) &&
+                    !string.Equals(origin.ToString(), $"{context.Request.Scheme}://{context.Request.Host}", StringComparison.OrdinalIgnoreCase))
+                { context.Response.StatusCode = 403; return; }
+            }
             context.Response.Headers["Cache-Control"] = "no-store";
             context.Response.Headers["X-Content-Type-Options"] = "nosniff";
             context.Response.Headers["X-Frame-Options"] = "DENY";
@@ -59,8 +89,12 @@ internal static class BotDashboard
                 await context.Response.WriteAsJsonAsync(new { error = "SQLite temporarily unavailable. Retry later." });
             }
         });
-        IResult Asset(string name, string contentType) => Results.File(
-            Path.Combine(AppContext.BaseDirectory, "wwwroot", name), contentType);
+        IResult Asset(string name, string contentType)
+        {
+            var embedded = typeof(BotDashboard).Assembly.GetManifestResourceStream("TbcAssets." + name);
+            return embedded is not null ? Results.File(embedded, contentType) :
+                Results.File(Path.Combine(AppContext.BaseDirectory, "wwwroot", name), contentType);
+        }
         app.MapGet("/", () => Asset("index.html", "text/html; charset=utf-8"));
         app.MapGet("/dashboard.css", () => Asset("dashboard.css", "text/css; charset=utf-8"));
         app.MapGet("/dashboard.js", () => Asset("dashboard.js", "text/javascript; charset=utf-8"));
@@ -147,6 +181,9 @@ internal static class BotDashboard
             changes.Writer.TryComplete();
         }
     }
+
+    private static bool SecretEquals(string a, string b) => System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+        System.Text.Encoding.UTF8.GetBytes(a), System.Text.Encoding.UTF8.GetBytes(b));
 
     private static IResult Bad() => Results.BadRequest(new { error = "Invalid dashboard parameters." });
     private static bool ValidHours(int? hours) => hours is null or (>= 1 and <= 2160);

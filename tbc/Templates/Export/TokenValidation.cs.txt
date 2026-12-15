@@ -1,0 +1,20 @@
+using System;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using Telegram.Bot;
+
+namespace GeneratedBot;
+
+internal static class TokenValidation
+{
+    internal static bool ValidShape(string token) => Regex.IsMatch(token, @"\A[0-9]{1,20}:[A-Za-z0-9_-]{20,128}\z");
+    internal static async Task CheckAsync(string token, CancellationToken ct)
+    {
+        if (!ValidShape(token)) throw new InvalidOperationException("Invalid Telegram token format.");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        var bot = new TelegramBotClient(token);
+        await bot.GetMe(cancellationToken: timeout.Token);
+    }
+}

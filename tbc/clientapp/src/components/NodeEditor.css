@@ -24,3 +24,5 @@
 .structure-output {
     display: none; /* скрыли отладочный JSON */
 }
+
+.export-hint { color: #64748b; font-size: 12px; line-height: 1.5; margin: 8px 0; }

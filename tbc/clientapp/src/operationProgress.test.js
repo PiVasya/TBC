@@ -21,3 +21,13 @@ test('terminal stage and progress cannot move backwards', () => {
     expect(preferJob(completed, { id: 8, status: 'Queued' })).toBe(completed);
     expect(preferPhase(phase, { completedSteps: 2, state: 'running' })).toBe(phase);
 });
+
+test('export uses real build milestones and never claims a hosted container was started', () => {
+    const op = { kind: 'Export', requestState: 'accepted', phase: { completedSteps: 3, state: 'running' } };
+    expect(operationSummary(op).state).toBe('active');
+    expect(operationTimeline(op).map(line => line.text)).toContain('Исходники подготовлены без Telegram-токена');
+    expect(operationTimeline(op).some(line => line.text.includes('готов к скачиванию'))).toBe(false);
+    const done = { ...op, phase: { completedSteps: 6, state: 'succeeded' } };
+    expect(operationSummary(done)).toEqual({ state: 'success', text: 'Файл готов к скачиванию' });
+    expect(operationSummary({ ...done, exportUnavailable: true }).state).toBe('unknown');
+});

@@ -5,6 +5,7 @@ import './NodeEditor.css';
 import useFlow, { attachCallbacks } from '../hooks/useFlow';
 import { listSchemas, getSchema } from '../api/schemaApi';
 import { createBot, rebuildBot } from '../api/botApi';
+import { createExport, exportTargets } from '../api/exportApi';
 import NodeSettingsPanel from './InlineNodeEditor';
 
 const req = require.context('./nodes', false, /\.jsx$/);
@@ -24,8 +25,17 @@ export default function NodeEditor({
     onCreated,
     onRebuilt,
     onOperationStart,
-    onOperationError
+    onOperationError,
+    initialTarget = 'site',
+    onExportAccepted
 }) {
+    const [target, setTarget] = useState(initialTarget);
+    const [androidEnabled, setAndroidEnabled] = useState(false);
+    useEffect(() => {
+        const controller = new AbortController();
+        exportTargets(controller.signal).then(result => setAndroidEnabled(result.androidEnabled === true)).catch(() => {});
+        return () => controller.abort();
+    }, []);
     const [name, setName] = useState(initialName);
     const [token, setToken] = useState(initialToken);
     const [adminId, setadminId] = useState(initialAdminId);
@@ -88,10 +98,18 @@ export default function NodeEditor({
     }, [botId, enrichNode, setNodes, setEdges]);
 
     const handleSave = async () => {
-        if (!dirty || saving) return;
+        if (saving || (target === 'site' && !dirty) || !name.trim() || !nodes.length) return;
         setSaving(true);
-        const operationId = onOperationStart?.(botId ? 'Rebuild' : 'Create', name, botId);
+        const operationId = target === 'site' ? onOperationStart?.(botId ? 'Rebuild' : 'Create', name, botId)
+            : onOperationStart?.('Export', name, 0, null, target);
         try {
+            if (target !== 'site') {
+                const result = await createExport({ name, target, adminId, schema: { nodes, edges } }, operationId);
+                onExportAccepted?.(operationId, result);
+                // Export does not register a hosted bot or save the editor's
+                // graph to PostgreSQL. Keep the editor open for other formats.
+                return;
+            }
             if (!botId) {
                 const job = await createBot({ name, telegramToken: token, adminId, schema: { nodes, edges } });
                 onCreated(job, operationId);
@@ -119,14 +137,25 @@ export default function NodeEditor({
                 <label>Имя бота<br />
                     <input className="form-input" value={name} onChange={e => setName(e.target.value)} />
                 </label>
-                <label>Telegram-токен<br />
-                    <input className="form-input" value={token} onChange={e => setToken(e.target.value)} />
+                <label>Тип сборки<br />
+                    <select className="form-input" value={target} onChange={e => setTarget(e.target.value)} disabled={saving}>
+                        <option value="site">Запустить на сайте</option>
+                        <option value="linux-x64">Linux x64 · .file (ELF)</option>
+                        <option value="win-x64">Windows x64 · .exe</option>
+                        <option value="rpm-x64">Fedora / RPM x64 · .rpm</option>
+                        <option value="android-arm64" disabled={!androidEnabled}>Android ARM64 · .apk{!androidEnabled ? ' (нужен SDK)' : ''}</option>
+                        <option value="docker-x64">Docker Linux x64 · .tar</option>
+                    </select>
                 </label>
+                {target === 'site' ? <label>Telegram-токен<br />
+                    <input className="form-input" type="password" autoComplete="off" value={token} onChange={e => setToken(e.target.value)} />
+                </label> : <p className="export-hint">Токен задаётся при первом запуске скачанного бота. Сборка не создаёт и не запускает бота на сайте.</p>}
+                {!androidEnabled && <p className="export-hint">APK доступен после включения Android SDK на сервере.</p>}
                 <label>Чат айди админа<br />
                     <input className="form-input" value={adminId} onChange={e => setadminId(e.target.value)} />
                 </label>
 
-                <button className="app-button sm" disabled={!dirty || saving} onClick={handleSave}>{saving ? 'Отправка…' : '💾 Сохранить'}</button>
+                <button className="app-button sm" disabled={saving || !name.trim() || !nodes.length || (target === 'site' && !dirty)} onClick={handleSave}>{saving ? 'Отправка…' : target === 'site' ? (botId ? 'Сохранить и пересобрать' : 'Собрать и запустить') : 'Собрать файл'}</button>
 
                 <h3>Версии схемы</h3>
                 <div style={{ margin: '0.5rem 0' }}>

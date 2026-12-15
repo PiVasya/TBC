@@ -44,6 +44,7 @@
 
   <ItemGroup>
     <Folder Include="wwwroot\" />
+    <InternalsVisibleTo Include="BotExportSmoke" />
   </ItemGroup>
 
 </Project>

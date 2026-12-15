@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.SpaServices.ReactDevelopmentServer;
 using Microsoft.EntityFrameworkCore;
 using tbc.Data;
 using tbc.Services;
+using tbc.Services.Exports;
 using Npgsql;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -28,6 +29,8 @@ builder.Services.AddHttpClient("BotDashboard", client => client.Timeout = Timeou
         ConnectTimeout = TimeSpan.FromSeconds(5), PooledConnectionLifetime = TimeSpan.Zero
     });
 builder.Services.AddSingleton<LiveEvents>();
+builder.Services.AddSingleton<ExportQueue>();
+builder.Services.AddHostedService<ExportQueue>(services => services.GetRequiredService<ExportQueue>());
 builder.Services.AddScoped<OperationTrace>();
 builder.Services.AddHostedService<DockerEventsWorker>();
 builder.Services.AddSingleton<DockerResourceIdentity>();

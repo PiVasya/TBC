@@ -36,6 +36,7 @@ services:
       - DOCKER_HOST=unix:///var/run/docker.sock
       - COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME:-tbc}
       - TBC_ALLOW_LEGACY_CONTAINERS=${TBC_ALLOW_LEGACY_CONTAINERS:-true}
+      - Exports__AndroidEnabled=${TBC_EXPORT_ANDROID_ENABLED:-false}
       - BuildWorker__Enabled=${TBC_BUILD_WORKER_ENABLED:-true}
       - BuildWorker__Parallelism=${TBC_BUILD_WORKER_PARALLELISM:-1}
       - ConnectionStrings__Default=Host=db;Port=5432;Database=tbcdb;Username=postgres;Password=secret

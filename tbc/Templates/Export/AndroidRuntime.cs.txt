@@ -1,0 +1,278 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Android.App;
+using Android.Content;
+using Android.OS;
+using Android.Text;
+using Android.Views;
+using Android.Widget;
+using Android.Security.Keystore;
+using Java.Security;
+using Javax.Crypto;
+using Javax.Crypto.Spec;
+using GeneratedBot.Web;
+
+namespace GeneratedBot;
+
+internal static class AndroidSecrets
+{
+    private const string Alias = "tbc.bot.token.v1";
+    internal static string DataPath(Context context) => Path.Combine(context.FilesDir!.AbsolutePath, "runtime");
+    internal static string Database(Context context) => Path.Combine(DataPath(context), "bot.db");
+    private static string SecretPath(Context context) => Path.Combine(DataPath(context), "token.encrypted");
+    internal static bool Configured(Context context) => File.Exists(SecretPath(context));
+
+    private static IKey OpenKey(bool create)
+    {
+        using var store = KeyStore.GetInstance("AndroidKeyStore")!;
+        store.Load(null, null);
+        if (store.GetKey(Alias, null) is { } existing) return existing;
+        if (!create) throw new InvalidOperationException("Token key missing.");
+        using var generator = KeyGenerator.GetInstance("AES", "AndroidKeyStore")!;
+        using var spec = new KeyGenParameterSpec.Builder(Alias, KeyStorePurpose.Encrypt | KeyStorePurpose.Decrypt)
+            .SetBlockModes(KeyProperties.BlockModeGcm)!
+            .SetEncryptionPaddings(KeyProperties.EncryptionPaddingNone)!
+            .SetKeySize(256)!.Build();
+        generator.Init(spec);
+        return generator.GenerateKey()!;
+    }
+
+    internal static string Read(Context context)
+    {
+        var bytes = File.ReadAllBytes(SecretPath(context));
+        if (bytes.Length is < 29 or > 4096) throw new InvalidOperationException("Invalid token storage.");
+        using var key = OpenKey(false);
+        using var cipher = Cipher.GetInstance("AES/GCM/NoPadding")!;
+        using var parameters = new GCMParameterSpec(128, bytes[..12]);
+        cipher.Init(CipherMode.DecryptMode, key, parameters);
+        var plain = cipher.DoFinal(bytes[12..])!;
+        try { return Encoding.UTF8.GetString(plain); }
+        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(plain); }
+    }
+
+    internal static void Save(Context context, string token)
+    {
+        Directory.CreateDirectory(DataPath(context));
+        using var key = OpenKey(true);
+        using var cipher = Cipher.GetInstance("AES/GCM/NoPadding")!;
+        cipher.Init(CipherMode.EncryptMode, key);
+        var iv = cipher.GetIV()!;
+        if (iv.Length != 12) throw new InvalidOperationException("Unexpected GCM IV length.");
+        var plain = Encoding.UTF8.GetBytes(token);
+        var path = SecretPath(context);
+        var temp = path + "." + Guid.NewGuid().ToString("N");
+        try
+        {
+            var encrypted = cipher.DoFinal(plain)!;
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            { stream.Write(iv); stream.Write(encrypted); stream.Flush(true); }
+            File.Move(temp, path, true);
+        }
+        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(plain); if (File.Exists(temp)) File.Delete(temp); }
+    }
+}
+
+[Service(Name = "by.tbc.generated.BotForegroundService", Exported = false)]
+public sealed class BotForegroundService : Service
+{
+    private const string Channel = "tbc.bot.running";
+    internal const string StopAction = "tbc.bot.STOP";
+    internal static event Action? Changed;
+    internal static bool Running { get; private set; }
+    internal static string State { get; private set; } = "Stopped";
+    private CancellationTokenSource? _stop;
+
+    public override IBinder? OnBind(Intent? intent) => null;
+    public override StartCommandResult OnStartCommand(Intent? intent, StartCommandFlags flags, int startId)
+    {
+        if (intent?.Action == StopAction)
+        {
+            State = "Stopping";
+            _stop?.Cancel();
+            if (_stop is null) { State = "Stopped"; StopSelf(); }
+            Changed?.Invoke();
+            return StartCommandResult.NotSticky;
+        }
+        if (_stop is not null) return StartCommandResult.NotSticky;
+        var manager = (NotificationManager)GetSystemService(NotificationService)!;
+        manager.CreateNotificationChannel(new NotificationChannel(Channel, "Telegram bot", NotificationImportance.Low));
+        var open = PendingIntent.GetActivity(this, 0, new Intent(this, typeof(MainActivity)), PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent);
+        var stop = PendingIntent.GetService(this, 1, new Intent(this, typeof(BotForegroundService)).SetAction(StopAction), PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent);
+        using var notification = new Notification.Builder(this, Channel)
+            .SetContentTitle(ExportSettings.Name).SetContentText("Telegram bot is running; tap to manage")
+            .SetSmallIcon(Android.Resource.Drawable.IcDialogInfo).SetOngoing(true).SetContentIntent(open)
+            .AddAction(new Notification.Action.Builder(null, "Stop", stop).Build()).Build();
+        StartForeground(1, notification);
+        var cancellation = _stop = new CancellationTokenSource();
+        Running = true; State = "Starting"; Changed?.Invoke();
+        _ = Task.Run(async () =>
+        {
+            var end = "Stopped";
+            try
+            {
+                var token = AndroidSecrets.Read(this);
+                await Program.RunAndroidAsync(AndroidSecrets.Database(this), token, cancellation.Token, () =>
+                {
+                    if (State == "Starting") State = "Running";
+                    Changed?.Invoke();
+                });
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            catch (Exception ex) { end = "Error: " + ex.GetType().Name; }
+            new Handler(Looper.MainLooper!).Post(() =>
+            {
+                _stop = null; cancellation.Dispose(); Running = false; State = end;
+                Changed?.Invoke(); StopForeground(StopForegroundFlags.Remove); StopSelf();
+            });
+        });
+        return StartCommandResult.NotSticky;
+    }
+
+    public override void OnDestroy()
+    {
+        _stop?.Cancel();
+        base.OnDestroy();
+    }
+}
+
+[Activity(Name = "by.tbc.generated.MainActivity", MainLauncher = true, Exported = true)]
+public sealed class MainActivity : Activity
+{
+    private EditText _token = null!;
+    private TextView _state = null!, _analytics = null!;
+    private Button _start = null!, _stop = null!;
+    private Spinner _period = null!;
+    private bool _visible, _configuring, _reading, _dirty;
+    private static readonly int[] Periods = [1, 24, 168, 720, 2160];
+
+    protected override void OnCreate(Bundle? savedInstanceState)
+    {
+        base.OnCreate(savedInstanceState);
+        Window?.SetFlags(WindowManagerFlags.Secure, WindowManagerFlags.Secure);
+        var layout = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        layout.SetPadding(28, 28, 28, 28);
+        layout.AddView(new TextView(this) { Text = ExportSettings.Name, TextSize = 24 });
+        _state = new TextView(this) { TextSize = 16 };
+        layout.AddView(_state);
+        _token = new EditText(this) { Hint = "Telegram token (first run or rotation)", InputType = InputTypes.ClassText | InputTypes.TextVariationPassword };
+        layout.AddView(_token);
+        _start = new Button(this) { Text = "Start bot" };
+        _stop = new Button(this) { Text = "Stop bot" };
+        layout.AddView(_start); layout.AddView(_stop);
+        _start.Click += async (_, _) => await StartAsync();
+        _stop.Click += (_, _) => StartService(new Intent(this, typeof(BotForegroundService)).SetAction(BotForegroundService.StopAction));
+        _period = new Spinner(this);
+        _period.Adapter = new ArrayAdapter<string>(this, Android.Resource.Layout.SimpleSpinnerDropDownItem, new[] { "1 hour", "24 hours", "7 days", "30 days", "90 days" });
+        _period.SetSelection(1);
+        _period.ItemSelected += (_, _) => Refresh();
+        layout.AddView(_period);
+        _analytics = new TextView(this) { TextSize = 16 };
+        _analytics.SetTextIsSelectable(true);
+        layout.AddView(_analytics);
+        var integrity = new Button(this) { Text = "Check SQLite integrity" };
+        integrity.Click += async (_, _) => await ShowIntegrityAsync();
+        layout.AddView(integrity);
+        var backup = new Button(this) { Text = "Export SQLite backup" };
+        backup.Click += (_, _) =>
+        {
+            if (!File.Exists(AndroidSecrets.Database(this))) { Toast.MakeText(this, "Database not initialized", ToastLength.Short)?.Show(); return; }
+            var intent = new Intent(Intent.ActionCreateDocument).SetType("application/octet-stream").AddCategory(Intent.CategoryOpenable);
+            intent.PutExtra(Intent.ExtraTitle, "bot-backup.db");
+            StartActivityForResult(intent, 100);
+        };
+        layout.AddView(backup);
+        var scroll = new ScrollView(this); scroll.AddView(layout); SetContentView(scroll);
+    }
+
+    protected override void OnStart()
+    {
+        base.OnStart(); _visible = true; BotForegroundService.Changed += Changed; Refresh();
+    }
+    protected override void OnStop()
+    {
+        _visible = false; BotForegroundService.Changed -= Changed; base.OnStop();
+    }
+    private void Changed() => RunOnUiThread(Refresh);
+
+    private async Task StartAsync()
+    {
+        if (_configuring || BotForegroundService.Running) return;
+        _configuring = true; Refresh();
+        try
+        {
+            var token = _token.Text?.Trim() ?? "";
+            if (token.Length != 0 || !AndroidSecrets.Configured(this))
+            {
+                if (AndroidSecrets.Configured(this) && AndroidSecrets.Read(this).Split(':')[0] != token.Split(':')[0])
+                    throw new InvalidOperationException("Another Telegram bot identity.");
+                await TokenValidation.CheckAsync(token, CancellationToken.None);
+                AndroidSecrets.Save(this, token);
+            }
+            _token.Text = "";
+            if (!_visible) return; // Foreground service must be started by a visible Activity.
+            StartForegroundService(new Intent(this, typeof(BotForegroundService)));
+            if (OperatingSystem.IsAndroidVersionAtLeast(33) && CheckSelfPermission(Android.Manifest.Permission.PostNotifications) != Android.Content.PM.Permission.Granted)
+                RequestPermissions(new[] { Android.Manifest.Permission.PostNotifications }, 101);
+        }
+        catch (Exception ex) { new AlertDialog.Builder(this).SetMessage("Could not configure/start bot (" + ex.GetType().Name + "). Check the token and network.").SetPositiveButton("OK", (_, _) => { }).Show(); }
+        finally { _configuring = false; Refresh(); }
+    }
+
+    private async void Refresh()
+    {
+        if (!_visible) return;
+        _state.Text = BotForegroundService.State + (AndroidSecrets.Configured(this) ? " | Token stored" : " | Token required");
+        _start.Enabled = !_configuring && !BotForegroundService.Running;
+        _stop.Enabled = BotForegroundService.Running;
+        _token.Enabled = _start.Enabled;
+        if (_reading) { _dirty = true; return; }
+        _reading = true;
+        try
+        {
+            do
+            {
+                _dirty = false;
+                var hours = Periods[Math.Clamp(_period.SelectedItemPosition, 0, Periods.Length - 1)];
+                var path = AndroidSecrets.Database(this);
+                var content = await Task.Run(() =>
+                {
+                    if (!File.Exists(path)) return "SQLite will be created on first start.";
+                    var data = JsonSerializer.SerializeToElement(new DashboardStore(path).Overview(hours));
+                    var totals = data.GetProperty("totals");
+                    return $"Messages: {totals.GetProperty("messages")}\nIncoming: {totals.GetProperty("incoming")}\nOutgoing: {totals.GetProperty("outgoing")}\nUnique users: {totals.GetProperty("uniqueUsers")}\nErrors: {totals.GetProperty("failures")}\nEvents: {totals.GetProperty("events")}\nSQLite: {new FileInfo(path).Length:N0} bytes";
+                });
+                if (_visible) _analytics.Text = content;
+            } while (_dirty && _visible);
+        }
+        catch (Exception) { if (_visible) _analytics.Text = "SQLite not ready or temporarily busy."; }
+        finally { _reading = false; }
+    }
+
+    private async Task ShowIntegrityAsync()
+    {
+        try
+        {
+            var result = await Task.Run(() => JsonSerializer.Serialize(new DashboardStore(AndroidSecrets.Database(this)).Integrity()));
+            if (_visible) new AlertDialog.Builder(this).SetTitle("SQLite integrity").SetMessage(result).SetPositiveButton("OK", (_, _) => { }).Show();
+        }
+        catch (Exception) { Toast.MakeText(this, "SQLite unavailable", ToastLength.Short)?.Show(); }
+    }
+
+    protected override async void OnActivityResult(int requestCode, Result resultCode, Intent? data)
+    {
+        base.OnActivityResult(requestCode, resultCode, data);
+        if (requestCode != 100 || resultCode != Result.Ok || data?.Data is not { } uri) return;
+        try
+        {
+            using var source = await Task.Run(() => new DashboardStore(AndroidSecrets.Database(this)).Backup());
+            using var destination = ContentResolver!.OpenOutputStream(uri, "wt") ?? throw new IOException();
+            await source.CopyToAsync(destination);
+            Toast.MakeText(this, "Backup saved", ToastLength.Short)?.Show();
+        }
+        catch (Exception) { Toast.MakeText(this, "Backup failed", ToastLength.Short)?.Show(); }
+    }
+}

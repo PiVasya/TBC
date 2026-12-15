@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { listBots, getBot, getBuildJob, deleteBot, startBot, stopBot } from './api/botApi';
 import NodeEditor from './components/NodeEditor';
 import { getContainers } from './api/containerApi';
+import { getExportStatus, releaseExport } from './api/exportApi';
 import './App.css';
 import './BotList.css';
 import './Loading.css';
@@ -37,6 +38,7 @@ export default function App() {
     const [bots, setBots] = useState([]);
     const [containers, setContainers] = useState([]);
     const [selected, setSelected] = useState(null);
+    const [editorTarget, setEditorTarget] = useState('site');
     const [loading, setLoading] = useState(true);
     const [botError, setBotError] = useState('');
     const [containerError, setContainerError] = useState('');
@@ -58,12 +60,12 @@ export default function App() {
             ? preferJob(latest, op.job) : latest, bot.latestBuild);
     }
 
-    function addOperation(kind, name, botId, job = null) {
+    function addOperation(kind, name, botId, job = null, exportTarget = null) {
         const id = operationId();
         setOperations(list => {
             // Bound finished session history, but retain all ongoing operations.
             let finished = 0;
-            return [{ id, kind, name, botId, job, requestState: job ? 'accepted' : 'sending' },
+            return [{ id, kind, name, botId, job, exportTarget, requestState: job ? 'accepted' : 'sending' },
                 ...list.filter(op => operationActive(op) || ++finished <= 9)];
         });
         setFocusedOperation(id);
@@ -82,6 +84,16 @@ export default function App() {
     function acceptOperation(id, job) {
         if (id != null) updateOperation(id, { job, botId: job.botId, requestState: 'accepted' });
         rememberJob(job);
+    }
+
+    function acceptExport(id, status) {
+        if (status?.id !== id) { failOperation(id, new Error('Некорректный ответ экспорта.')); return; }
+        updateOperation(id, { requestState: 'accepted', exportStatus: status, exportUnavailable: false });
+    }
+
+    async function removeExport(id) {
+        try { await releaseExport(id); updateOperation(id, { exportUnavailable: true }); }
+        catch (error) { alert(error.message); }
     }
 
     function failOperation(id, error) {
@@ -156,6 +168,12 @@ export default function App() {
             // A job can finish while disconnected and be superseded by a newer
             // job before reconnect. Resolve that particular ID once, not on a timer.
             for (const op of operationsRef.current) {
+                if (op.kind === 'Export') {
+                    if (!op.exportUnavailable && op.requestState !== 'sending') getExportStatus(op.id, signal).then(status => {
+                        if (!signal.aborted) updateOperation(op.id, status ? { exportStatus: status, requestState: 'accepted' } : { exportUnavailable: true });
+                    }).catch(() => {});
+                    continue;
+                }
                 if (!isActive(op.job)) continue;
                 getBuildJob(op.job.botId, op.job.id, signal).then(job => {
                     if (!signal.aborted && job?.id === op.job.id && job.botId === op.job.botId) updateJob(op.id, job);
@@ -172,6 +190,15 @@ export default function App() {
             let phase;
             try { phase = JSON.parse(event.data); } catch { return; }
             if (!phase || typeof phase.key !== 'string' || !Number.isInteger(phase.completedSteps)) return;
+            if (phase.kind === 'Export' && phase.key.startsWith('export:')) {
+                const id = phase.key.slice(7);
+                setOperations(ops => ops.map(op => op.id === id && op.kind === 'Export'
+                    ? { ...op, exportPhase: preferPhase(op.exportPhase, phase) } : op));
+                if (phase.state !== 'running' && operationsRef.current.some(op => op.kind === 'Export' && op.id === id))
+                    getExportStatus(id, signal).then(status => {
+                        if (!signal.aborted) updateOperation(id, status ? { exportStatus: status } : { exportUnavailable: true });
+                    }).catch(() => {});
+            }
             setPhases(previous => {
                 const accepted = preferPhase(previous[phase.key], phase);
                 if (accepted === previous[phase.key]) return previous;
@@ -199,7 +226,7 @@ export default function App() {
         }
         connect();
         return () => { controller.abort(); clearTimeout(reconnect); source?.close(); refreshRef.current = () => {}; };
-    }, [updateJob]);
+    }, [updateJob, updateOperation]);
 
     async function withPending(bot, operation) {
         if (pending.current.has(bot.id) || isActive(effectiveJob(bot))) return;
@@ -225,13 +252,15 @@ export default function App() {
 
     function startNew() {
         setSelected(null);
+        setEditorTarget('site');
         setMode('new');
     }
 
-    const openEdit = bot => withPending(bot, async () => {
+    const openEdit = (bot, target = 'site') => withPending(bot, async () => {
         const full = await getBot(bot.id);
         if (isActive(full.latestBuild)) throw new Error('Для бота уже выполняется сборка.');
         setSelected(full);
+        setEditorTarget(target);
         setMode('edit');
     });
 
@@ -264,7 +293,10 @@ export default function App() {
     }
 
     const visibleOperations = operations.map(op => {
-        const phase = phases[op.job ? `build:${op.job.id}` : op.id];
+        const status = op.exportStatus;
+        const fromStatus = status ? { key: `export:${op.id}`, botId: 0, kind: 'Export', completedSteps: status.completedSteps, state: status.state } : undefined;
+        const phase = op.kind === 'Export' ? preferPhase(preferPhase(fromStatus, op.exportPhase), phases[`export:${op.id}`])
+            : phases[op.job ? `build:${op.job.id}` : op.id];
         return { ...op, phase: phase?.kind === op.kind && phase.botId === op.botId ? phase : undefined, liveConnected };
     });
     const focused = visibleOperations.find(op => op.id === focusedOperation);
@@ -308,6 +340,7 @@ export default function App() {
                                         )}
                                         {running && <a className="bot-dashboard-link" href={`/bots/${b.id}/`} target="_blank" rel="noopener noreferrer">Панель бота ↗</a>}
                                         <button className="app-button sm" disabled={busy} onClick={() => openEdit(b)}>Edit</button>
+                                        <button className="app-button outline sm" disabled={busy} onClick={() => openEdit(b, 'linux-x64')}>Экспорт</button>
                                         <button className="app-button outline sm" disabled={busy} onClick={() => remove(b)}>Delete</button>
                                     </div>
                                 </li>
@@ -327,11 +360,13 @@ export default function App() {
                         onRebuilt={onDone}
                         onOperationStart={addOperation}
                         onOperationError={failOperation}
+                        initialTarget={editorTarget}
+                        onExportAccepted={acceptExport}
                     />
                 </div>
             )}
             <OperationDock operations={visibleOperations} onOpen={setFocusedOperation} />
-            {focused && <OperationProgress key={focused.id} operation={focused} onClose={() => setFocusedOperation(null)} />}
+            {focused && <OperationProgress key={focused.id} operation={focused} onReleaseExport={removeExport} onClose={() => setFocusedOperation(null)} />}
         </div>
     );
 }

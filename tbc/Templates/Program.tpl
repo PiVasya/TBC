@@ -78,6 +78,9 @@ namespace GeneratedBot
         static Program()
         {
             BotConfig.AdminChatId = {{ AdminChatId }};
+#if TBC_PORTABLE || TBC_ANDROID
+            if (BotConfig.AdminChatId == 0) BotConfig.AdminChatId = null;
+#endif
             BotConfig.BotId = {{ BotId }};
             BotConfig.SchemaId = {{ SchemaId }};
             // 3.1 Линейные переходы
@@ -98,6 +101,30 @@ namespace GeneratedBot
             {{ end }}
         }
 
+#if TBC_ANDROID
+        internal static async Task RunAndroidAsync(string database, string token, CancellationToken stoppingToken, Action changed)
+        {
+            _pendingQuestion.Clear();
+            ActionNode.ClearPending();
+            using var journal = new BotJournal(database, BotConfig.BotId, BotConfig.SchemaId, token);
+            BotConfig.Journal = journal;
+            journal.Changed += changed;
+            changed();
+            try { await PollTelegramAsync(token, stoppingToken); }
+            finally { journal.Changed -= changed; }
+        }
+#elif TBC_PORTABLE
+        static async Task Main(string[] args)
+        {
+            try { await PortableRuntime.RunAsync(args, PollTelegramAsync); }
+            catch (Exception ex)
+            {
+                // Do not write exception messages or request URLs that can contain credentials.
+                Console.Error.WriteLine($"Portable bot initialization failed ({ex.GetType().Name}). Check the data directory, token and network; use --configure to set a token.");
+                Environment.ExitCode = 1;
+            }
+        }
+#else
         static async Task Main()
         {
             try
@@ -120,6 +147,8 @@ namespace GeneratedBot
             }
         }
 
+#endif
+
         private static async Task PollTelegramAsync(string token, CancellationToken stoppingToken)
         {
             using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
@@ -140,7 +169,11 @@ namespace GeneratedBot
             {
                 RuntimeLog.Write("RuntimeError", "Failed", error: ex);
                 Console.Error.WriteLine($"Bot runtime failed ({ex.GetType().Name}).");
+#if TBC_ANDROID
+                throw;
+#else
                 Environment.ExitCode = 1;
+#endif
             }
             finally
             {
@@ -349,6 +382,10 @@ namespace GeneratedBot
             long,
             (Dictionary<string, INode?> Map, int MessageId, bool Delete, ITelegramBotClient Bot, CancellationToken Ct, ActionNode Node)
         > _pending = new();
+
+#if TBC_ANDROID
+        internal static void ClearPending() => _pending.Clear();
+#endif
 
         public ActionNode(string text, List<(string, INode?)> buttons)
         {

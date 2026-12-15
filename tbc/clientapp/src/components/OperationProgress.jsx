@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { operationActive, operationLabels, operationSummary, operationTimeline } from '../operationProgress';
+import { operationActive, operationLabels, operationSummary, operationTimeline, exportTargetLabels } from '../operationProgress';
 import './OperationProgress.css';
+import { exportDownloadUrl } from '../api/exportApi';
 
-export function OperationProgress({ operation, onClose }) {
+export function OperationProgress({ operation, onClose, onReleaseExport }) {
     const dialog = useRef(null);
     useEffect(() => {
         const element = dialog.current;
@@ -28,7 +29,7 @@ export function OperationProgress({ operation, onClose }) {
                 <div>
                     <div className="operation-eyebrow">TBC / ОПЕРАЦИЯ</div>
                     <h2 id="operation-title">{operationLabels[operation.kind] || operation.kind}</h2>
-                    <p className="operation-bot-name">{operation.name || 'Новый бот'}{operation.job && ` · #${operation.job.id}`}</p>
+                    <p className="operation-bot-name">{operation.name || 'Новый бот'}{operation.job && ` · #${operation.job.id}`}{operation.exportTarget && ` · ${exportTargetLabels[operation.exportTarget]}`}</p>
                 </div>
                 <button type="button" className="operation-close" aria-label="Закрыть ход операции" onClick={onClose}>×</button>
             </div>
@@ -51,6 +52,18 @@ export function OperationProgress({ operation, onClose }) {
             {!operation.liveConnected && active && <p className="operation-notice" role="status">Связь SSE прервана. Переподключаемся; последнее подтверждённое состояние сохранено.</p>}
             {operation.job?.status === 'Failed' && <p className="operation-notice error" role="alert">{operation.job.error || 'Подробности в логах API.'}</p>}
             {operation.requestState === 'unknown' && summary.state !== 'success' && <p className="operation-notice error" role="alert">{operation.error || 'Ответ сервера не получен.'}</p>}
+            {operation.kind === 'Export' && operation.exportStatus?.error && summary.state === 'error' && <p className="operation-notice error" role="alert">{operation.exportStatus.error}</p>}
+            {operation.kind === 'Export' && summary.state === 'success' && <div className="export-result">
+                <a className="operation-action" href={exportDownloadUrl(operation.id)} download>Скачать сборку</a>
+                <p>{operation.exportStatus?.fileName || `tbc-bot-${operation.id}`}{operation.exportStatus?.bytes ? ` · ${(operation.exportStatus.bytes / 1048576).toFixed(1)} МиБ` : ''}</p>
+                <p>Файл хранится на сервере 1 час. Сохраните его перед удалением сборки.</p>
+                {operation.exportTarget === 'linux-x64' && <code>{`chmod +x tbc-bot-${operation.id}.file && ./tbc-bot-${operation.id}.file`}</code>}
+                {operation.exportTarget === 'win-x64' && <p>Запустите EXE от обычного пользователя. Токен будет запрошен при первом запуске.</p>}
+                {operation.exportTarget === 'rpm-x64' && <code>{`sudo dnf install ./tbc-bot-${operation.id}.rpm\ntbc-bot-${operation.id}`}</code>}
+                {operation.exportTarget === 'android-arm64' && <p>Установите APK на Android 8+ ARM64, введите токен и нажмите Start bot. Приложение использует нативную панель; работа в фоне зависит от Android.</p>}
+                {operation.exportTarget === 'docker-x64' && <code>{`docker load -i tbc-bot-${operation.id}.tar\ndocker run -it --name bot-${operation.id} -p 127.0.0.1:8080:8080 -v bot-${operation.id}-data:/data tbc-export-${operation.id}:1`}</code>}
+                <button className="operation-detail-link" type="button" onClick={() => { if (window.confirm('Удалить скачиваемый файл с сервера TBC?')) onReleaseExport?.(operation.id); }}>Удалить файл на сервере</button>
+            </div>}
             <div className="operation-footer">
                 <p>{active ? 'Можно свернуть окно: операция продолжится.' : summary.state === 'success' && operation.job ? 'Запуск контейнера подтверждён. Готовность Telegram проверяется отдельно.' : 'История текущего сеанса доступна в разделе «Операции».'}</p>
                 <button type="button" className="operation-action" onClick={onClose}>{active ? 'Свернуть' : 'Закрыть'}</button>

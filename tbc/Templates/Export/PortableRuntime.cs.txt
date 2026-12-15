@@ -1,0 +1,161 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using GeneratedBot.Storage;
+using GeneratedBot.Web;
+using Microsoft.Extensions.Hosting;
+
+namespace GeneratedBot;
+
+internal static class PortableRuntime
+{
+    private const UnixFileMode PrivateDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+    private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+    private const UnixFileMode OtherAccess = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+        UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+
+    public static async Task RunAsync(string[] args, Func<string, CancellationToken, Task> polling)
+    {
+        var configure = args.Length == 1 && args[0] == "--configure";
+        if (args.Length != 0 && !configure) throw new InvalidOperationException("Only --configure is supported.");
+        var state = StatePath();
+        EnsurePrivateDirectory(state);
+        var lockFile = Path.Combine(state, "runtime.lock");
+        RejectLink(lockFile);
+        using var exclusive = new FileStream(lockFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(lockFile, PrivateFile);
+        var secretPath = Path.Combine(state, OperatingSystem.IsWindows() ? "token.dpapi" : "token.secret");
+        RejectLink(secretPath);
+        var old = File.Exists(secretPath) ? ReadToken(secretPath) : null;
+        var token = old;
+        if (configure || token is null)
+        {
+            var secretFile = Environment.GetEnvironmentVariable("TBC_TOKEN_FILE");
+            token = !string.IsNullOrWhiteSpace(secretFile) ? ReadExternal(secretFile) : PromptToken();
+            // Avoid mixing the history of two different Telegram bot identities.
+            if (old is not null && old.Split(':')[0] != token.Split(':')[0])
+                throw new InvalidOperationException("This database belongs to another Telegram bot. Export a separate instance.");
+            await TokenValidation.CheckAsync(token, CancellationToken.None);
+            SaveToken(secretPath, token);
+            Console.WriteLine("Telegram token verified and stored.");
+            if (configure) return;
+        }
+        if (!TokenValidation.ValidShape(token)) throw new InvalidOperationException("Stored token is invalid; run --configure.");
+        var database = Path.Combine(state, "bot.db");
+        RejectLink(database);
+        RejectLink(database + "-wal"); RejectLink(database + "-shm");
+        using var journal = new BotJournal(database, BotConfig.BotId, BotConfig.SchemaId, token);
+        BotConfig.Journal = journal;
+        var access = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        // A dynamically assigned port avoids conflicts between multiple local bots.
+        // Container port stays fixed for docker publish. The private dashboard
+        // requires a per-run access capability before it issues a cookie.
+        await using var app = BotDashboard.Create(database, BotConfig.BotId, BotConfig.SchemaId,
+            ExportSettings.Id, ct => polling(token, ct), port: ExportSettings.Container ? 8080 : 0,
+            loopback: !ExportSettings.Container, journal: journal, standaloneAccess: access);
+        await app.StartAsync();
+        var url = ExportSettings.Container ? "http://127.0.0.1:8080" : app.Urls.Single();
+        url += "/?access=" + access;
+        Console.WriteLine($"Bot: {ExportSettings.Name}");
+        Console.WriteLine($"Data: {state}");
+        Console.WriteLine($"Private dashboard: {url}");
+        if (!ExportSettings.Container && OperatingSystem.IsWindows())
+        {
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+        }
+        await app.WaitForShutdownAsync();
+    }
+
+    private static string StatePath()
+    {
+        if (ExportSettings.Container) return "/data/runtime";
+        if (OperatingSystem.IsWindows())
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TBC", "bots", ExportSettings.Id);
+        if (ExportSettings.Installed)
+        {
+            var xdg = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+            if (string.IsNullOrEmpty(xdg) || !Path.IsPathFullyQualified(xdg))
+                xdg = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share");
+            return Path.Combine(xdg, "tbc", "bots", ExportSettings.Id);
+        }
+        var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Executable path unavailable.");
+        return Path.Combine(Path.GetDirectoryName(executable)!, ".tbc-" + ExportSettings.Id);
+    }
+
+    internal static void EnsurePrivateDirectory(string path)
+    {
+        RejectLink(path);
+        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(path);
+        else
+        {
+            Directory.CreateDirectory(path, PrivateDirectory);
+            if ((File.GetUnixFileMode(path) & OtherAccess) != 0)
+                throw new InvalidOperationException("Data directory must be private (chmod 700).");
+        }
+        RejectLink(path);
+    }
+
+    private static void RejectLink(string path)
+    {
+        // Includes dangling symbolic links. Do not follow a link to a secret or DB.
+        var info = new FileInfo(path);
+        if (info.LinkTarget is not null || ((File.Exists(path) || Directory.Exists(path)) &&
+            (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0))
+            throw new InvalidOperationException("Symbolic links are not allowed for runtime state.");
+    }
+
+    internal static string ReadToken(string path)
+    {
+        RejectLink(path);
+        if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(path) & OtherAccess) != 0)
+            throw new InvalidOperationException("Token file must be private (chmod 600).");
+        if (new FileInfo(path).Length > 16_384) throw new InvalidOperationException("Invalid token file.");
+        var bytes = File.ReadAllBytes(path);
+        var plain = OperatingSystem.IsWindows() ? ProtectedData.Unprotect(bytes, null, DataProtectionScope.CurrentUser) : bytes;
+        try { return Encoding.UTF8.GetString(plain).Trim(); }
+        finally { CryptographicOperations.ZeroMemory(plain); }
+    }
+
+    internal static void SaveToken(string path, string token)
+    {
+        var plain = Encoding.UTF8.GetBytes(token);
+        var bytes = OperatingSystem.IsWindows() ? ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser) : plain;
+        var temp = path + "." + Guid.NewGuid().ToString("N");
+        try
+        {
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = PrivateFile;
+            using (var stream = new FileStream(temp, options)) { stream.Write(bytes); stream.Flush(flushToDisk: true); }
+            File.Move(temp, path, overwrite: true);
+        }
+        finally { CryptographicOperations.ZeroMemory(plain); if (File.Exists(temp)) File.Delete(temp); }
+    }
+
+    private static string ReadExternal(string path)
+    {
+        if (new FileInfo(path).Length > 4096) throw new InvalidOperationException("Invalid external secret file.");
+        return File.ReadAllText(path).Trim();
+    }
+
+    private static string PromptToken()
+    {
+        if (Console.IsInputRedirected)
+            throw new InvalidOperationException("First run requires a terminal or TBC_TOKEN_FILE.");
+        Console.Write("Telegram token (input hidden): ");
+        var result = new StringBuilder();
+        while (true)
+        {
+            var key = Console.ReadKey(intercept: true);
+            if (key.Key == ConsoleKey.Enter) break;
+            if (key.Key == ConsoleKey.Backspace) { if (result.Length > 0) result.Length--; continue; }
+            if (!char.IsControl(key.KeyChar) && result.Length < 150) result.Append(key.KeyChar);
+        }
+        Console.WriteLine();
+        return result.ToString().Trim();
+    }
+}

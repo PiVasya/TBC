@@ -1,0 +1,56 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Threading.Tasks;
+using GeneratedBot.Storage;
+using GeneratedBot.Web;
+
+namespace GeneratedBot;
+
+internal static class PortableChecks
+{
+    public static async Task Main(string[] args)
+    {
+        const string fakeToken = "123456789:TEST_TOKEN_NEVER_SENT_TO_TELEGRAM";
+        if (TokenValidation.ValidShape("not-a-token") || !TokenValidation.ValidShape(fakeToken)) throw new Exception("Token validation.");
+        var path = Path.Combine(args[0], "private-state");
+        PortableRuntime.EnsurePrivateDirectory(path);
+        var secret = Path.Combine(path, "test-secret");
+        PortableRuntime.SaveToken(secret, fakeToken);
+        if (PortableRuntime.ReadToken(secret) != fakeToken) throw new Exception("Token round-trip.");
+        if (OperatingSystem.IsWindows())
+        {
+            if (System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(secret)).Contains(fakeToken)) throw new Exception("DPAPI plaintext.");
+        }
+        else if (File.GetUnixFileMode(secret) != (UnixFileMode.UserRead | UnixFileMode.UserWrite)) throw new Exception("Token is not 0600.");
+        File.Delete(secret);
+        var database = Path.Combine(path, "bot.db");
+        using var journal = new BotJournal(database, 1, 1, fakeToken);
+        const string access = "f00d-smoke-access";
+        await using var app = BotDashboard.Create(database, 1, 1, "smoke", port: 0, loopback: true, journal: journal, standaloneAccess: access);
+        await app.StartAsync();
+        try
+        {
+            using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, CookieContainer = new CookieContainer() })
+            { BaseAddress = new Uri(app.Urls.Single()) };
+            using var denied = await client.GetAsync("/api/db");
+            if (denied.StatusCode != HttpStatusCode.Forbidden) throw new Exception("Public standalone API.");
+            using var login = await client.GetAsync("/?access=" + access);
+            if (login.StatusCode != HttpStatusCode.Redirect || login.Headers.Location?.OriginalString != "/") throw new Exception("Standalone capability login.");
+            using var html = await client.GetAsync("/");
+            if (!html.IsSuccessStatusCode || !(await html.Content.ReadAsStringAsync()).Contains("dashboard.js")) throw new Exception("Embedded dashboard.");
+            using var js = await client.GetAsync("/dashboard.js");
+            if (!js.IsSuccessStatusCode || !(await js.Content.ReadAsStringAsync()).Contains("EventSource")) throw new Exception("Embedded SSE assets.");
+            using var overview = await client.GetAsync("/api/overview?hours=1");
+            if (!overview.IsSuccessStatusCode) throw new Exception("Standalone SQLite dashboard.");
+            using var rebinding = new HttpRequestMessage(HttpMethod.Get, "/api/db");
+            rebinding.Headers.Host = "not-localhost.example";
+            using var rejected = await client.SendAsync(rebinding);
+            if (rejected.StatusCode != HttpStatusCode.Forbidden) throw new Exception("Host validation.");
+        }
+        finally { await app.StopAsync(); }
+        Console.WriteLine("Portable private token storage, embedded dashboard and local access checks passed.");
+    }
+}
