@@ -17,7 +17,7 @@ namespace tbc.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "9.0.4")
+                .HasAnnotation("ProductVersion", "10.0.15")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -96,9 +96,10 @@ namespace tbc.Migrations
 
                     b.HasIndex("Status", "CreatedAt", "Id");
 
-                    b.ToTable("BotBuildJobs", t =>
+                    b.ToTable("BotBuildJobs", null, t =>
                         {
                             t.HasCheckConstraint("CK_BotBuildJobs_Kind", "\"Kind\" IN ('Create', 'Start', 'Rebuild')");
+
                             t.HasCheckConstraint("CK_BotBuildJobs_Status", "\"Status\" IN ('Queued', 'Generating', 'Building', 'Deploying', 'Completed', 'Failed', 'Cancelled')");
                         });
                 });
