@@ -1,0 +1,126 @@
+#nullable enable
+using System;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using GeneratedBot.Storage;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Telegram.Bot;
+using Telegram.Bot.Types;
+
+namespace GeneratedBot;
+
+internal static class StorageChecks
+{
+    public static async Task Main(string[] args)
+    {
+        var path = Path.Combine(args[0], "bot1.db");
+        const string token = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi";
+        using var http = new HttpClient(new FakeTelegram());
+        var bot = new TelegramBotClient(token, http);
+        var method = typeof(Program).GetMethod("UpdateHandler", BindingFlags.NonPublic | BindingFlags.Static)!;
+        async Task UpdateAsync(string json)
+        {
+            var update = JsonSerializer.Deserialize<Update>(json, RuntimeLog.JsonOptions)!;
+            await (Task)method.Invoke(null, new object[] { bot, update, CancellationToken.None })!;
+        }
+        // Force Program's generated graph initializer before assigning the journal.
+        System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(Program).TypeHandle);
+        using (var journal = new BotJournal(path, 1, 42, token))
+        {
+            BotConfig.Journal = journal;
+            await UpdateAsync("""
+                {"update_id":1,"message":{"message_id":10,"date":1730000000,"chat":{"id":101,"type":"private"},
+                 "from":{"id":101,"is_bot":false,"first_name":"Alice","username":"alice"},"text":"/start"}}
+                """);
+            await UpdateAsync("""
+                {"update_id":2,"callback_query":{"id":"button-1","from":{"id":101,"is_bot":false,"first_name":"Alice"},
+                 "chat_instance":"chat-1","data":"Next","message":{"message_id":102,"date":1730000000,"chat":{"id":101,"type":"private"},"text":"Choose"}}}
+                """);
+            await UpdateAsync("""
+                {"update_id":3,"message":{"message_id":77,"date":1730000000,"chat":{"id":101,"type":"private"},
+                 "from":{"id":101,"is_bot":false,"first_name":"Alice"},"text":"my answer"}}
+                """);
+            await UpdateAsync("""
+                {"update_id":4,"message":{"message_id":78,"date":1730000000,"chat":{"id":101,"type":"private"},
+                 "from":{"id":101,"is_bot":false,"first_name":"Alice"},"photo":[{"file_id":"a","file_unique_id":"b","width":100,"height":100}]}}
+                """);
+            await RuntimeLog.DrainDeletesAsync();
+            try
+            {
+                await RuntimeLog.ApiAsync<int>("FakeFailure", () => Task.FromException<int>(new InvalidOperationException(token)));
+                throw new Exception("Expected failure was not thrown.");
+            }
+            catch (InvalidOperationException) { }
+            Parallel.For(0, 20, _ => journal.Write(journal.NewEvent("ConcurrentWrite")));
+        }
+        using (var journal = new BotJournal(path, 1, 43, token))
+            journal.Write(journal.NewEvent("NewSchema", content: "still the same database"));
+        using (var db = Open(path))
+        {
+            Require(db.Database.GetAppliedMigrations().Any(), "EF migration not applied");
+            Require(!db.Database.HasPendingModelChanges(), "SQLite migration differs from model");
+            Require(db.Runs.Count() == 2 && db.Runs.All(r => r.StoppedAtUtc != null), "runtime history");
+            Require(db.Events.Any(e => e.SchemaId == 42) && db.Events.Any(e => e.SchemaId == 43), "schema history");
+            Require(db.Users.Count() == 1 && db.Chats.Count() == 1, "user/chat history");
+            Require(db.Events.Count(e => e.Kind == "IncomingMessage") == 3, "all incoming messages");
+            Require(db.Events.Any(e => e.Kind == "IncomingUpdate" && e.UpdateId == 2), "callback update");
+            Require(db.Events.Any(e => e.Kind == "MessageSend" && e.Outcome == "Succeeded" && e.SaveRequested == false && e.MessageId != null), "mandatory outgoing log without SaveToDb");
+            Require(db.Events.Any(e => e.Kind == "AdminNotification" && e.Outcome == "Succeeded"), "admin notification");
+            Require(db.Events.Any(e => e.Kind == "ButtonPressed" && e.NodeId == "4" && e.Content == "Next"), "button log");
+            Require(db.Events.Any(e => e.Kind == "QuestionAnswer" && e.NodeId == "6" && e.MessageId == 77), "answer log");
+            Require(db.Events.Any(e => e.Kind == "MessageDelete" && e.Outcome == "Succeeded" && e.MessageId == 77), "delete actual answer ID");
+            Require(db.Events.Any(e => e.Kind == "NodeExecution" && e.NodeId == "3" && e.Outcome == "Succeeded"), "delay execution");
+            Require(db.Events.Any(e => e.Kind == "NodeTransition" && e.NodeId == "4" && e.Payload == "6"), "button transition");
+            Require(db.Events.Count(e => e.Kind == "ConcurrentWrite") == 20, "serialized writes");
+            var failed = db.Events.Single(e => e.Kind == "FakeFailure" && e.Outcome == "Failed");
+            Require(failed.ErrorMessage == "[REDACTED]" && db.Events.Any(e => e.OperationId == failed.OperationId && e.Outcome == "Started"), "failure and secret redaction");
+            db.Database.OpenConnection();
+            using var command = db.Database.GetDbConnection().CreateCommand();
+            command.CommandText = "PRAGMA journal_mode;";
+            Require((string?)command.ExecuteScalar() == "wal", "SQLite WAL");
+        }
+        var refused = false;
+        try { using var wrong = new BotJournal(path, 2, 43, token); }
+        catch (InvalidOperationException) { refused = true; }
+        Require(refused, "foreign SQLite was accepted");
+        var other = Path.Combine(args[0], "bot2.db");
+        using (var journal = new BotJournal(other, 2, 1, token)) { }
+        using (var db = Open(other)) Require(db.Users.Count() == 0 && db.Runs.Count() == 1, "bot isolation");
+        Console.WriteLine("SQLite persistence, journaling and Telegram graph smoke checks passed.");
+    }
+
+    private static BotDbContext Open(string path) => new(new DbContextOptionsBuilder<BotDbContext>()
+        .UseSqlite(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString()).Options);
+    private static void Require(bool condition, string name)
+    {
+        if (!condition) throw new Exception("SQLite runtime smoke failed: " + name);
+    }
+
+    private sealed class FakeTelegram : HttpMessageHandler
+    {
+        private int _messageId = 100;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            // No HTTP requests leave this handler.
+            var method = request.RequestUri!.AbsolutePath.Split('/').Last().ToLowerInvariant();
+            var json = method switch
+            {
+                "getchat" => """{"ok":true,"result":{"id":101,"type":"private","first_name":"Alice","username":"alice","accent_color_id":0,"max_reaction_count":1}}""",
+                "sendmessage" => "{\"ok\":true,\"result\":{\"message_id\":" + Interlocked.Increment(ref _messageId) +
+                    ",\"date\":1730000000,\"chat\":{\"id\":101,\"type\":\"private\"},\"text\":\"sent\"}}",
+                "deletemessage" => """{"ok":true,"result":true}""",
+                _ => throw new InvalidOperationException("Unexpected Telegram method: " + method)
+            };
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+        }
+    }
+}

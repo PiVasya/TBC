@@ -18,7 +18,8 @@ namespace tbc.Services.CodeGen
             string telegramToken,
             long adminChatId,
             int BotId,
-            string templatesPath)
+            string templatesPath,
+            int schemaId)
         {
             Console.WriteLine("[CodeGen] Starting GenerateCode");
             Console.WriteLine($"[CodeGen] Raw schemaJson length = {schemaJson.Length}");
@@ -77,7 +78,7 @@ namespace tbc.Services.CodeGen
                     }
                 }
 
-                action.Buttons.AddRange(buttons.Select(b => (b.Label, b.NextVar)));
+                action.Buttons.AddRange(buttons.Select(b => new TemplateButton(JsonConvert.ToString(b.Label), b.NextVar)));
             }
 
             // 4) связи Next (без StartNode и ButtonNode) -------------------------------------
@@ -122,9 +123,11 @@ namespace tbc.Services.CodeGen
             var programCode = programTpl.Render(new
             {
                 TelegramToken = telegramToken,
+                TelegramTokenLiteral = JsonConvert.ToString(telegramToken),
                 AdminChatId = adminChatId,
                 Nodes = nodes,
                 BotId =  BotId,
+                SchemaId = schemaId,
                 Links = links,
                 Commands = commands,
                 DefaultNodeVar = defaultNode,

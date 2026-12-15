@@ -51,6 +51,38 @@ namespace tbc.Services
             };
         }
 
+        public const string DataVolumeLabel = "tbc.bot.data";
+        public const string BotBirthLabel = "tbc.bot.birth";
+
+        // The birth value comes from persisted PostgreSQL, not the current build.
+        // A fresh database reusing bot ID 1 cannot adopt an old bot's data volume.
+        public string DataVolumeName(int botId, DateTime createdAt)
+        {
+            var labels = CreateDataVolumeLabels(botId, createdAt);
+            var input = string.Join(":", InstanceName, labels[BotIdLabel], labels[BotBirthLabel]);
+            var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(input));
+            return $"tbc-data-{labels[BotIdLabel]}-{Convert.ToHexString(hash).ToLowerInvariant()[..32]}";
+        }
+
+        public Dictionary<string, string> CreateDataVolumeLabels(int botId, DateTime createdAt)
+        {
+            if (botId <= 0) throw new ArgumentOutOfRangeException(nameof(botId));
+            if (createdAt.Kind != DateTimeKind.Utc || createdAt == default)
+                throw new InvalidOperationException("Bot creation time must be persisted UTC.");
+            return new(StringComparer.Ordinal)
+            {
+                [ManagedLabel] = "true",
+                [InstanceLabel] = InstanceName,
+                [BotIdLabel] = botId.ToString(CultureInfo.InvariantCulture),
+                [BotBirthLabel] = createdAt.Ticks.ToString(CultureInfo.InvariantCulture),
+                [DataVolumeLabel] = "sqlite"
+            };
+        }
+
+        public bool MatchesDataVolume(IDictionary<string, string>? labels, int botId, DateTime createdAt) =>
+            labels is not null && CreateDataVolumeLabels(botId, createdAt).All(expected =>
+                labels.TryGetValue(expected.Key, out var actual) && actual == expected.Value);
+
         // Call only AFTER verifying the exact registered container ID and bot ID.
         public bool MatchesRegisteredContainer(IDictionary<string, string>? labels, int botId)
         {

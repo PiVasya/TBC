@@ -238,7 +238,8 @@ namespace tbc.Services
                         telegramToken: settings?.TelegramToken ?? bot.Token,
                         BotId : bot.Id,
                         adminChatId: Convert.ToInt64(settings?.AdminId ?? bot.AdminId),
-                        templatesPath: _templatesPath);
+                        templatesPath: _templatesPath,
+                        schemaId: schemaId);
                 Console.WriteLine($"[BotService] GeneratedCode length={generatedCode.Length}");
                 Console.WriteLine($"[BotService] GeneratedProj length={generatedProj.Length}");
                 Console.WriteLine($"[BotService] GeneratedDocker length={generatedDocker.Length}");

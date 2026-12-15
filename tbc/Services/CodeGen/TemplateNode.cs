@@ -6,9 +6,12 @@ namespace tbc.Services.CodeGen
     /// Модель одной ноды для генерации кода.
     /// Собирает: VarName, ConstructorArgs, лог-флаги, saveToDb, delete/duration и список кнопок (для ActionNode).
     /// </summary>
+    internal sealed record TemplateButton(string LabelLiteral, string NextVar);
+
     internal class TemplateNode
     {
         public string Id { get; }
+        public string IdLiteral => Newtonsoft.Json.JsonConvert.ToString(Id);
         public string Type { get; }
         public string VarName { get; }
         public string ConstructorArgs { get; set; }
@@ -28,8 +31,8 @@ namespace tbc.Services.CodeGen
         public bool HasColumnLayout { get; }
         public bool ColumnLayout { get; }
 
-        /// <summary> Для ActionNode: список пар (Label, VarName) дочерних кнопок. </summary>
-        public List<(string Label, string VarName)> Buttons { get; } = new();
+        /// <summary> Для ActionNode: подпись и целевая нода каждой кнопки. </summary>
+        public List<TemplateButton> Buttons { get; } = new();
 
         public TemplateNode(Node n)
         {

@@ -4,6 +4,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Templates/Storage/**/bin/**;Templates/Storage/**/obj/**</DefaultItemExcludes>
     <UserSecretsId>0a29f280-9002-4d0e-9d9d-32434de96fb5</UserSecretsId>
     <DockerDefaultTargetOS>Linux</DockerDefaultTargetOS>
     <DockerComposeProjectPath>..\docker-compose.dcproj</DockerComposeProjectPath>
@@ -11,8 +12,10 @@
 
   <ItemGroup>
     <Compile Remove="compiler\**" />
+    <Compile Remove="Templates/Storage/**/*.cs" />
+    <EmbeddedResource Remove="Templates/Storage/**" />
     <Content Remove="compiler\**" />
-	  <Content Include="Templates\**\*.*">
+	  <Content Include="Templates\**\*.*" Exclude="Templates/**/bin/**;Templates/**/obj/**">
 		  <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 		  <CopyToPublishDirectory>Always</CopyToPublishDirectory>
   </Content>

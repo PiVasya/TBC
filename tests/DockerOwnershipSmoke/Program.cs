@@ -22,6 +22,19 @@ try
         incomplete.Remove(key);
         Check(!identity.MatchesRegisteredContainer(incomplete, 15), $"Missing {key}");
     }
+    var birth = new DateTime(2026, 12, 15, 0, 0, 0, DateTimeKind.Utc);
+    var volume = identity.DataVolumeName(15, birth);
+    var volumeLabels = identity.CreateDataVolumeLabels(15, birth);
+    Check(volume == identity.DataVolumeName(15, birth), "Stable per-bot SQLite volume");
+    Check(volume != identity.DataVolumeName(15, birth.AddTicks(10)), "Reused ID has another data volume");
+    Check(volume != identity.DataVolumeName(16, birth), "Other bot has another data volume");
+    Check(identity.MatchesDataVolume(volumeLabels, 15, birth), "Own SQLite volume");
+    Check(!identity.MatchesDataVolume(volumeLabels, 16, birth), "Wrong SQLite owner");
+    Check(!identity.MatchesDataVolume(volumeLabels, 15, birth.AddTicks(10)), "Wrong bot incarnation");
+    Check(!identity.MatchesDataVolume(null, 15, birth), "Never adopt legacy volume");
+    Check(!identity.MatchesDataVolume(labels, 15, birth), "Container labels cannot authorize a volume");
+    Check(!identity.MatchesDataVolume(new Dictionary<string, string>(volumeLabels)
+        { [DockerResourceIdentity.InstanceLabel] = "other" }, 15, birth), "Foreign SQLite volume");
     var foreign = new Dictionary<string, string>(labels) { [DockerResourceIdentity.InstanceLabel] = "tbc-other" };
     Check(!identity.MatchesRegisteredContainer(foreign, 15), "Foreign installation");
     var unmanaged = new Dictionary<string, string>(labels) { [DockerResourceIdentity.ManagedLabel] = "false" };

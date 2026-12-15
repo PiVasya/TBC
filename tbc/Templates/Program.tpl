@@ -8,8 +8,9 @@ using Telegram.Bot;
 using Telegram.Bot.Polling;
 using Telegram.Bot.Types.ReplyMarkups;
 using Telegram.Bot.Types;
-using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Infrastructure;
+using GeneratedBot.Storage;
+using System.Text.Json;
+using System.Runtime.InteropServices;
 
 namespace GeneratedBot
 {
@@ -24,6 +25,7 @@ namespace GeneratedBot
         static readonly TextNode {{ node.VarName }}
             = new TextNode({{ node.ConstructorArgs }})
         {
+            Id = {{ node.IdLiteral }},
             {{ if node.HasLogUsage    }}LogUsage    = {{ node.LogUsage }},{{ end }}
             {{ if node.HasNotifyAdmin }}NotifyAdmin = {{ node.NotifyAdmin }},{{ end }}
             {{ if node.HasSaveToDb    }}SaveToDb    = {{ node.SaveToDb }},{{ end }}
@@ -36,6 +38,7 @@ namespace GeneratedBot
         static readonly DelayNode {{ node.VarName }}
             = new DelayNode({{ node.ConstructorArgs }})
         {
+            Id = {{ node.IdLiteral }},
             {{ if node.HasLogUsage    }}LogUsage    = {{ node.LogUsage }},{{ end }}
             {{ if node.HasNotifyAdmin }}NotifyAdmin = {{ node.NotifyAdmin }},{{ end }}
             {{ if node.HasSaveToDb    }}SaveToDb    = {{ node.SaveToDb }},{{ end }}
@@ -46,6 +49,7 @@ namespace GeneratedBot
         static readonly QuestionNode {{ node.VarName }}
             = new QuestionNode({{ node.ConstructorArgs }})
         {
+            Id = {{ node.IdLiteral }},
             {{ if node.HasLogUsage    }}LogUsage    = {{ node.LogUsage }},{{ end }}
             {{ if node.HasNotifyAdmin }}NotifyAdmin = {{ node.NotifyAdmin }},{{ end }}
             {{ if node.HasSaveToDb    }}SaveToDb    = {{ node.SaveToDb }},{{ end }}
@@ -60,6 +64,7 @@ namespace GeneratedBot
         static readonly ActionNode {{ node.VarName }}
             = new ActionNode({{ node.ConstructorArgs }})
         {
+            Id = {{ node.IdLiteral }},
             {{ if node.HasLogUsage    }}LogUsage    = {{ node.LogUsage }},{{ end }}
             {{ if node.HasNotifyAdmin }}NotifyAdmin = {{ node.NotifyAdmin }},{{ end }}
             {{ if node.HasSaveToDb    }}SaveToDb    = {{ node.SaveToDb }},{{ end }}
@@ -74,6 +79,7 @@ namespace GeneratedBot
         {
             BotConfig.AdminChatId = {{ AdminChatId }};
             BotConfig.BotId = {{ BotId }};
+            BotConfig.SchemaId = {{ SchemaId }};
             // 3.1 Линейные переходы
             {{ for link in Links }}
             {{ link.ParentVar }}.Next = {{ link.ChildVar }};
@@ -84,8 +90,8 @@ namespace GeneratedBot
                 {{ if node.Type == "ActionNode" }}
                     {{ for btn in node.Buttons }}
             {{ node.VarName }}.Buttons.Add((
-                "{{ btn.Item1 }}",
-                {{ if btn.Item2 != "null" }}{{ btn.Item2 }}{{ else }}null{{ end }}
+                {{ btn.LabelLiteral }},
+                {{ btn.NextVar }}
             ));
                     {{ end }}
                 {{ end }}
@@ -94,89 +100,153 @@ namespace GeneratedBot
 
         static async Task Main()
         {
-            Console.WriteLine("поптыка запустить бота");
-            var bot = new TelegramBotClient("{{ TelegramToken }}");
-            
-
-            const string conn =
-                "Host=db;Port=5432;Database=tbcdb;Username=tbc;Password=supersecret";
-
-
-
-            var opt = new DbContextOptionsBuilder<AppDbContext>()
-              .UseNpgsql(conn)
-              .Options;
-
-            // пул на 32 контекста (по умолчанию)
-            BotConfig.DbFactory = new PooledDbContextFactory<AppDbContext>(opt);
-
-            // если нужны миграции:
-            using var scope = BotConfig.DbFactory.CreateDbContext();
-            scope.Database.Migrate();
-
-            await bot.DeleteWebhook();
-            bot.StartReceiving(UpdateHandler, ErrorHandler);
-            Console.WriteLine("Bot started...");
-            await Task.Delay(-1);
+            using var shutdown = new CancellationTokenSource();
+            using var signal = OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()
+                ? PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx =>
+                { ctx.Cancel = true; shutdown.Cancel(); }) : null;
+            ConsoleCancelEventHandler onCancel = (_, args) => { args.Cancel = true; shutdown.Cancel(); };
+            Console.CancelKeyPress += onCancel;
+            try
+            {
+                const string token = {{ TelegramTokenLiteral }};
+                using var journal = new BotJournal("/data/bot.db", BotConfig.BotId, BotConfig.SchemaId, token);
+                BotConfig.Journal = journal;
+                try
+                {
+                    var bot = new TelegramBotClient(token);
+                    await RuntimeLog.ApiAsync("DeleteWebhook", async () =>
+                    {
+                        await bot.DeleteWebhook(cancellationToken: shutdown.Token);
+                        return true;
+                    });
+                    RuntimeLog.Write("PollingStarted", "Succeeded");
+                    Console.WriteLine("Bot started...");
+                    // Await polling so SIGTERM can stop it and flush delayed deletes.
+                    await bot.ReceiveAsync(UpdateHandler, ErrorHandler, cancellationToken: shutdown.Token);
+                }
+                catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
+                catch (Exception ex)
+                {
+                    RuntimeLog.Write("RuntimeError", "Failed", error: ex);
+                    Console.Error.WriteLine($"Bot runtime failed ({ex.GetType().Name}).");
+                    Environment.ExitCode = 1;
+                }
+                finally
+                {
+                    shutdown.Cancel();
+                    await RuntimeLog.DrainDeletesAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                // No token, connection string or message body in technical logs.
+                Console.Error.WriteLine($"Bot storage/runtime initialization or shutdown failed ({ex.GetType().Name}).");
+                Environment.ExitCode = 1;
+            }
+            finally { Console.CancelKeyPress -= onCancel; }
         }
 
-
-               static async Task UpdateHandler(ITelegramBotClient bot, Update upd, CancellationToken ct)
+        static async Task UpdateHandler(ITelegramBotClient bot, Update upd, CancellationToken ct)
         {
-            // 1) ответ на вопрос
-            if (upd.Message?.Text is string answer && _pendingQuestion.TryGetValue(upd.Message.Chat.Id, out var wr))
+            try
             {
-                _pendingQuestion.Remove(upd.Message.Chat.Id);
-                var next = wr.OnResponse(answer);
-                await Run(next, bot, upd.Message.Chat.Id, ct);
-                return;
+                RuntimeLog.SetUpdate(upd);
+                // Persist all received updates, including those unsupported by the graph.
+                RuntimeLog.ObserveUpdate(upd);
+                if (upd.Message?.Text is string answer && _pendingQuestion.TryGetValue(upd.Message.Chat.Id, out var wr))
+                {
+                    _pendingQuestion.Remove(upd.Message.Chat.Id);
+                    RuntimeLog.Write("QuestionAnswer", chatId: upd.Message.Chat.Id, node: wr.Node,
+                        content: answer, messageId: upd.Message.Id);
+                    var next = wr.OnResponse(answer, upd.Message.Id);
+                    RuntimeLog.Transition(wr.Node, next, upd.Message.Chat.Id);
+                    await Run(next, bot, upd.Message.Chat.Id, ct);
+                }
+                else if (upd.CallbackQuery is { } callback)
+                {
+                    if (callback.Message is { } message && callback.Data is string data &&
+                        ActionNode.TryTakeNext(message.Chat.Id, data, out var nextA))
+                        await Run(nextA, bot, message.Chat.Id, ct);
+                    else
+                        RuntimeLog.Write("CallbackIgnored", content: callback.Data,
+                            chatId: callback.Message?.Chat.Id, messageId: callback.Message?.Id);
+                }
+                else if (upd.Message?.Text is string cmd)
+                {
+                    var chatId = upd.Message.Chat.Id;
+                    INode? start = cmd switch {
+                        {{ for c in Commands }}
+                        {{ c.CommandLiteral }} => {{ c.NodeVar }},
+                        {{ end }}
+                        _ => {{ DefaultNodeVar }}
+                    };
+                    RuntimeLog.Write("ScenarioEntry", chatId: chatId, node: start, content: cmd,
+                        messageId: upd.Message.Id);
+                    await Run(start, bot, chatId, ct);
+                }
+                else RuntimeLog.Write("UpdateIgnored");
+                RuntimeLog.Write("UpdateHandled", "Succeeded");
             }
-
-            // 2) callback от кнопок
-            if (upd.CallbackQuery != null)
+            catch (OperationCanceledException ex) when (ct.IsCancellationRequested)
             {
-                var chatId = upd.CallbackQuery.Message.Chat.Id;
-                var data   = upd.CallbackQuery.Data;
-                if (ActionNode.TryTakeNext(chatId, data, out var nextA))
-                    await Run(nextA, bot, chatId, ct);
-                return;
+                RuntimeLog.Write("UpdateHandled", "Cancelled", error: ex);
+                throw;
             }
-
-            // 3) новая команда
-            if (upd.Message?.Text is string cmd)
+            catch (Exception ex)
             {
-                var chatId = upd.Message.Chat.Id;
-                INode? start = cmd switch {
-                    {{ for c in Commands }}
-                    "{{ c.CommandText }}" => {{ c.NodeVar }},
-                    {{ end }}
-                    _ => {{ DefaultNodeVar }}
-                };
-                await Run(start, bot, chatId, ct);
+                RuntimeLog.Write("UpdateHandled", "Failed", error: ex);
+                throw;
             }
+            finally { RuntimeLog.ClearUpdate(); }
         }
 
         static Task ErrorHandler(ITelegramBotClient bot, Exception ex, CancellationToken ct)
-            => Task.Run(() => Console.WriteLine($"Error: {ex.Message}"));
+        {
+            RuntimeLog.Write("TelegramPollingError", ct.IsCancellationRequested ? "Cancelled" : "Failed", error: ex);
+            Console.Error.WriteLine($"Telegram polling error ({ex.GetType().Name}).");
+            return Task.CompletedTask;
+        }
 
         static async Task Run(INode? start, ITelegramBotClient bot, long chatId, CancellationToken ct)
         {
             var current = start;
             while (current != null)
             {
-                var result = await current.ExecuteAsync(bot, chatId, ct);
-                switch (result)
+                ct.ThrowIfCancellationRequested();
+                var node = current;
+                var execution = Guid.NewGuid().ToString("N");
+                RuntimeLog.Write("NodeExecution", "Started", chatId, node, operationId: execution);
+                try
                 {
-                    case NextResult nr:
-                        current = nr.Next; break;
-                    case DelayResult dr:
-                        if (dr.Delay > TimeSpan.Zero) await Task.Delay(dr.Delay, ct);
-                        current = dr.Next; break;
-                    case BranchResult br:
-                        current = null; break;
-                    case WaitForResponseResult wr:
-                        _pendingQuestion[chatId] = wr;
-                        current = null; break;
+                    var result = await node.ExecuteAsync(bot, chatId, ct);
+                    switch (result)
+                    {
+                        case NextResult nr:
+                            current = nr.Next; break;
+                        case DelayResult dr:
+                            if (dr.Delay > TimeSpan.Zero) await Task.Delay(dr.Delay, ct);
+                            current = dr.Next; break;
+                        case BranchResult:
+                            current = null; break;
+                        case WaitForResponseResult wr:
+                            _pendingQuestion[chatId] = wr;
+                            current = null; break;
+                        default: throw new InvalidOperationException("Unknown node result.");
+                    }
+                    RuntimeLog.Write("NodeExecution", "Succeeded", chatId, node,
+                        operationId: execution, payload: result.GetType().Name);
+                    if (result is NextResult or DelayResult) RuntimeLog.Transition(node, current, chatId);
+                    else RuntimeLog.Write("WaitingForInput", chatId: chatId, node: node, payload: result.GetType().Name);
+                }
+                catch (OperationCanceledException ex) when (ct.IsCancellationRequested)
+                {
+                    RuntimeLog.Write("NodeExecution", "Cancelled", chatId, node, operationId: execution, error: ex);
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    RuntimeLog.Write("NodeExecution", "Failed", chatId, node, operationId: execution, error: ex);
+                    throw;
                 }
             }
         }
@@ -187,6 +257,7 @@ namespace GeneratedBot
 {
     internal interface INode
     {
+        string Id { get; }
         Task<NodeResult> ExecuteAsync(
             ITelegramBotClient bot,
             long chatId,
@@ -195,6 +266,7 @@ namespace GeneratedBot
 
     internal class TextNode : INode
     {
+        public string Id { get; init; } = "";
         public string Text { get; }
         public INode? Next { get; set; }
 
@@ -209,39 +281,22 @@ namespace GeneratedBot
         public async Task<NodeResult> ExecuteAsync(
             ITelegramBotClient bot, long chatId, CancellationToken ct)
         {
-            Chat chat = await bot.GetChat(chatId);
+            var chat = await RuntimeLog.ApiAsync("GetChat", () => bot.GetChat(chatId, cancellationToken: ct), chatId, this);
 
             if (LogUsage)
-                Console.WriteLine($"[TextNode] Chat {chatId}: sending “{Text}”");
+                Console.WriteLine($"[TextNode] Chat {chatId}: sending message at node {Id}");
 
             if (NotifyAdmin && BotConfig.AdminChatId.HasValue)
             {
-                await bot.SendMessage(
-                    chatId: BotConfig.AdminChatId.Value,
-                    text: $"[Notify] Человек @{chat.Username} {chatId} достиг “{Text}”",
-                    cancellationToken: ct);
+                await RuntimeLog.SendAsync(bot, BotConfig.AdminChatId.Value,
+                    $"[Notify] Человек @{chat.Username} {chatId} достиг “{Text}”", this, ct,
+                    kind: "AdminNotification");
             }
                 
 
-            var msg = await bot.SendMessage(
-                chatId: chatId,
-                text: Text,
-                cancellationToken: ct);
-
-            if (SaveToDb)
-            {
-                // TODO: сохранить msg.MessageId и текст в БД
-                Console.WriteLine($"[TextNode] Chat {chatId}: saving message {msg.MessageId} to DB");
-            }
-
+            var msg = await RuntimeLog.SendAsync(bot, chatId, Text, this, ct, saveRequested: SaveToDb);
             if (DeleteAfter && DurationSeconds > 0)
-            {
-                _ = Task.Run(async () =>
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(DurationSeconds));
-                    await bot.DeleteMessage(chatId, msg.MessageId, ct);
-                });
-            }
+                RuntimeLog.ScheduleDelete(bot, chatId, msg.Id, this, DurationSeconds, ct);
 
             return new NextResult(Next);
         }
@@ -249,6 +304,7 @@ namespace GeneratedBot
 
     internal class DelayNode : INode
     {
+        public string Id { get; init; } = "";
         public int Seconds { get; }
         public INode? Next { get; set; }
         public bool LogUsage { get; set; }
@@ -265,6 +321,7 @@ namespace GeneratedBot
             if (LogUsage)
                 Console.WriteLine($"[DelayNode] Chat {chatId}: delaying {Seconds}s");
 
+            RuntimeLog.Write("DelayScheduled", chatId: chatId, node: this, payload: Seconds.ToString(System.Globalization.CultureInfo.InvariantCulture));
             return Task.FromResult<NodeResult>(
                 new DelayResult(TimeSpan.FromSeconds(Seconds), Next)
             );
@@ -273,6 +330,7 @@ namespace GeneratedBot
 
     internal class ActionNode : INode
     {
+        public string Id { get; init; } = "";
 
         public int DurationSeconds { get; set; }
         public bool LogUsage { get; set; }
@@ -286,7 +344,7 @@ namespace GeneratedBot
         // флаг DeleteAfter, сам бот и token отмены
         private static readonly Dictionary<
             long,
-            (Dictionary<string, INode?> Map, int MessageId, bool Delete, ITelegramBotClient Bot, CancellationToken Ct)
+            (Dictionary<string, INode?> Map, int MessageId, bool Delete, ITelegramBotClient Bot, CancellationToken Ct, ActionNode Node)
         > _pending = new();
 
         public ActionNode(string text, List<(string, INode?)> buttons)
@@ -302,12 +360,11 @@ namespace GeneratedBot
     {
         // 1. Заголовок-вопрос
         if (LogUsage)
-            Console.WriteLine($"[ActionNode] Chat {chatId}: sending buttons “{Text}”");
+            Console.WriteLine($"[ActionNode] Chat {chatId}: sending buttons at node {Id}");
 
         if (NotifyAdmin && BotConfig.AdminChatId.HasValue)
-            await bot.SendMessage(BotConfig.AdminChatId.Value,
-                                  $"[Notify] Chat {chatId} reached ActionNode “{Text}”",
-                                  cancellationToken: ct);
+            await RuntimeLog.SendAsync(bot, BotConfig.AdminChatId.Value,
+                $"[Notify] Chat {chatId} reached ActionNode “{Text}”", this, ct, kind: "AdminNotification");
 
         // 2. Собираем строки клавиатуры
         List<List<InlineKeyboardButton>> rows;
@@ -355,27 +412,9 @@ namespace GeneratedBot
         var map = Buttons.ToDictionary(b => b.Label, b => b.Next);
 
         // 4. Отправляем
-        var msg = await bot.SendMessage(chatId, Text,
-                                        replyMarkup: markup,
-                                        cancellationToken: ct);
-
-        if (SaveToDb && BotConfig.DbFactory is { } f)
-        {
-            using var db = f.CreateDbContext();
-            db.BotMessages.Add(new BotMessage
-            {
-                ChatId     = chatId,
-                IsIncoming = false,
-                BotId = BotConfig.BotId,
-                Timestamp = DateTime.UtcNow,
-                NodeType   = nameof(ActionNode),
-                Payload    = null,
-                Content    = Text
-            });
-            db.SaveChanges();
-        }
-
-        _pending[chatId] = (map, msg.MessageId, DeleteAfter, bot, ct);
+        var msg = await RuntimeLog.SendAsync(bot, chatId, Text, this, ct,
+            markup, SaveToDb);
+        _pending[chatId] = (map, msg.Id, DeleteAfter, bot, ct, this);
         return new BranchResult(markup, map);
     }
 
@@ -392,32 +431,11 @@ namespace GeneratedBot
                 // убираем из ожидания, чтобы не реагировать дважды
                 _pending.Remove(chatId);
 
-                // если флаг удаления стоит и у нас есть валидный messageId
+                RuntimeLog.Write("ButtonPressed", chatId: chatId, node: entry.Node,
+                    content: data, messageId: entry.MessageId);
+                RuntimeLog.Transition(entry.Node, next, chatId);
                 if (entry.Delete && entry.MessageId != 0)
-                {
-                    _ = Task.Run(async () =>
-                    {
-                        await Task.Delay(TimeSpan.FromSeconds(1));
-                        await entry.Bot.DeleteMessage(chatId, entry.MessageId, entry.Ct);
-                    });
-                }
-                // сохраняем факт нажатия кнопки
-                if (BotConfig.DbFactory is { } f2)
-                {
-                    using var db = f2.CreateDbContext();
-                    db.BotMessages.Add(new BotMessage
-                    {
-                        ChatId     = chatId,
-                        IsIncoming = true,
-                        BotId = BotConfig.BotId,
-                        Timestamp = DateTime.UtcNow,
-                        NodeType   = nameof(ActionNode),
-                        Payload    = data,           // подпись кнопки
-                        Content    = string.Empty
-                    });
-                    db.SaveChanges();
-                }
-
+                    RuntimeLog.ScheduleDelete(entry.Bot, chatId, entry.MessageId, entry.Node, 1, entry.Ct);
 
                 return true;
             }
@@ -428,6 +446,7 @@ namespace GeneratedBot
 
     internal class QuestionNode : INode
     {
+        public string Id { get; init; } = "";
         public string Text { get; }
         public INode? Next { get; set; }
 
@@ -445,85 +464,31 @@ namespace GeneratedBot
             CancellationToken ct)
         {
             if (LogUsage)
-                Console.WriteLine($"[QuestionNode] Chat {chatId}: asking “{Text}”");
+                Console.WriteLine($"[QuestionNode] Chat {chatId}: asking at node {Id}");
 
             if (NotifyAdmin && BotConfig.AdminChatId.HasValue)
             {
-                await bot.SendMessage(
-                    chatId: BotConfig.AdminChatId.Value,
-                    text: $"[Notify] Chat {chatId} reached QuestionNode “{Text}”",
-                    cancellationToken: ct);
+                await RuntimeLog.SendAsync(bot, BotConfig.AdminChatId.Value,
+                    $"[Notify] Chat {chatId} reached QuestionNode “{Text}”", this, ct, kind: "AdminNotification");
             }
 
-            // отправляем вопрос
-            var questionMsg = await bot.SendMessage(
-                chatId: chatId,
-                text: Text,
-                cancellationToken: ct);
-
-            if (SaveToDb && BotConfig.DbFactory is { } f)
-            {
-                using var db = f.CreateDbContext();
-                db.BotMessages.Add(new BotMessage
-                {
-                    ChatId     = chatId,
-                    IsIncoming = false,
-                    BotId = BotConfig.BotId,
-                    Timestamp = DateTime.UtcNow,
-                    NodeType   = nameof(QuestionNode),
-                    Payload    = null,
-                    Content    = Text
-                });
-                db.SaveChanges();
-            }
-
-            // планируем автoудалить вопрос через DurationSeconds (если нужно)
+            var questionMsg = await RuntimeLog.SendAsync(bot, chatId, Text, this, ct, saveRequested: SaveToDb);
             if (DeleteAfter && DurationSeconds > 0)
-            {
-                _ = Task.Run(async () =>
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(DurationSeconds));
-                    await bot.DeleteMessage(chatId, questionMsg.MessageId, ct);
-                });
-            }
+                RuntimeLog.ScheduleDelete(bot, chatId, questionMsg.Id, this, DurationSeconds, ct);
 
-            // возвращаем делегат, который выполнится при поступлении ответа
             return new WaitForResponseResult(
+                node: this,
                 prompt: Text,
-                onResponse: answer =>
+                onResponse: (answer, answerMessageId) =>
                 {
                     if (LogUsage)
-                        Console.WriteLine($"[QuestionNode] Chat {chatId}: answered “{answer}”");
-
+                        Console.WriteLine($"[QuestionNode] Chat {chatId}: answered at node {Id}");
                     if (DeleteAfter)
                     {
-                        // через секунду удаляем и вопрос, и (предположительно) ответ
-                        _ = Task.Run(async () =>
-                        {
-                            await Task.Delay(TimeSpan.FromSeconds(1));
-                            // удаляем вопрос
-                            await bot.DeleteMessage(chatId, questionMsg.MessageId, ct);
-                            // удаляем следующее сообщение (скорее всего — ответ)
-                            await bot.DeleteMessage(chatId, questionMsg.MessageId + 1, ct);
-                        });
+                        RuntimeLog.ScheduleDelete(bot, chatId, questionMsg.Id, this, 1, ct);
+                        // The actual incoming message ID is available, no guessing +1.
+                        RuntimeLog.ScheduleDelete(bot, chatId, answerMessageId, this, 1, ct);
                     }
-
-                    if (BotConfig.DbFactory is { } f2)
-                    {
-                        using var db = f2.CreateDbContext();
-                        db.BotMessages.Add(new BotMessage
-                        {
-                            ChatId     = chatId,
-                            IsIncoming = true,
-                            BotId = BotConfig.BotId,
-                            Timestamp = DateTime.UtcNow,
-                            NodeType   = nameof(QuestionNode),
-                            Payload    = null,           // можно продублировать answer, если нужно
-                            Content    = answer
-                        });
-                        db.SaveChanges();
-                    }
-
                     return Next;
                 }
             );
@@ -573,11 +538,13 @@ namespace GeneratedBot
     internal sealed class WaitForResponseResult : NodeResult
     {
         internal string Prompt { get; }
-        internal Func<string, INode?> OnResponse { get; }
+        internal INode Node { get; }
+        internal Func<string, int, INode?> OnResponse { get; }
         internal WaitForResponseResult(
-            string prompt,
-            Func<string, INode?> onResponse)
+            INode node, string prompt,
+            Func<string, int, INode?> onResponse)
         {
+            Node = node;
             Prompt = prompt;
             OnResponse = onResponse;
         }
@@ -595,40 +562,145 @@ namespace GeneratedBot
         public static long? AdminChatId { get; set; }
         public static int BotId { get; set; }
 
-        public static IDbContextFactory<AppDbContext>? DbFactory { get; set; }
+        public static int SchemaId { get; set; }
+        public static BotJournal Journal { get; set; } = null!;
     }
 }
 
 namespace GeneratedBot
 {
-
-    internal class AppDbContext : DbContext
+    // Centralized instrumentation for all runtime operations without changing the
+    // graph executor or introducing another web server/framework.
+    internal static class RuntimeLog
     {
-        public DbSet<BotMessage> BotMessages => Set<BotMessage>();
+        private sealed record UpdateContext(int UpdateId, long? ChatId, long? UserId);
+        private static readonly AsyncLocal<UpdateContext?> Current = new();
+        internal static readonly JsonSerializerOptions JsonOptions = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+            PropertyNameCaseInsensitive = true,
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter(JsonNamingPolicy.SnakeCaseLower) }
+        };
+        private static readonly List<Task> Deletes = new();
+        private static readonly object DeleteLock = new();
 
-        public AppDbContext(DbContextOptions<AppDbContext> options) : base(options) { }
-    }
+        public static void SetUpdate(Update upd)
+        {
+            var message = upd.Message ?? upd.EditedMessage ?? upd.ChannelPost ?? upd.EditedChannelPost
+                ?? upd.BusinessMessage ?? upd.EditedBusinessMessage;
+            var user = upd.CallbackQuery?.From ?? message?.From ?? upd.InlineQuery?.From
+                ?? upd.ChosenInlineResult?.From ?? upd.ChatJoinRequest?.From
+                ?? upd.MyChatMember?.From ?? upd.ChatMember?.From;
+            Current.Value = new UpdateContext(upd.Id,
+                message?.Chat.Id ?? upd.CallbackQuery?.Message?.Chat.Id ?? upd.ChatJoinRequest?.Chat.Id,
+                user?.Id);
+        }
 
-    public class BotMessage
-    {
-        public int Id { get; set; }
-        public int BotId { get; set; }
-        public long ChatId { get; set; }
-        public DateTime Timestamp { get; set; }
-        public bool IsIncoming { get; set; }
-        public string Content { get; set; } = null!;
+        public static void ClearUpdate() => Current.Value = null;
 
-        /// <summary>
-        /// Тип ноды, из которой сообщение родилось
-        /// (TextNode, ActionNode, QuestionNode …).
-        /// </summary>
-        public string NodeType { get; set; } = null!;
+        public static void ObserveUpdate(Update upd)
+        {
+            var message = upd.Message ?? upd.EditedMessage ?? upd.ChannelPost ?? upd.EditedChannelPost
+                ?? upd.BusinessMessage ?? upd.EditedBusinessMessage;
+            var user = upd.CallbackQuery?.From ?? message?.From ?? upd.InlineQuery?.From
+                ?? upd.ChosenInlineResult?.From ?? upd.ChatJoinRequest?.From
+                ?? upd.MyChatMember?.From ?? upd.ChatMember?.From;
+            var chat = message?.Chat ?? upd.CallbackQuery?.Message?.Chat ?? upd.ChatJoinRequest?.Chat
+                ?? upd.MyChatMember?.Chat ?? upd.ChatMember?.Chat;
+            var now = DateTime.UtcNow;
+            var journal = BotConfig.Journal;
+            journal.Write(journal.NewEvent(message is null ? "IncomingUpdate" : "IncomingMessage",
+                chatId: chat?.Id, userId: user?.Id, updateId: upd.Id,
+                messageId: message?.Id ?? upd.CallbackQuery?.Message?.Id,
+                content: message?.Text ?? message?.Caption ?? upd.CallbackQuery?.Data,
+                payload: JsonSerializer.Serialize(upd, JsonOptions)),
+                user is null ? null : new BotUser { Id = user.Id, Username = user.Username,
+                    FirstName = user.FirstName, LastName = user.LastName, FirstSeenUtc = now, LastSeenUtc = now },
+                chat is null ? null : new BotChat { Id = chat.Id, Type = chat.Type.ToString(),
+                    FirstSeenUtc = now, LastSeenUtc = now });
+        }
 
-        /// <summary>
-        /// подпись выбранной кнопки.
-        /// Если QuestionNode — текст ответа пользователя.
-        /// В остальных случаях может быть null.
-        /// </summary>
-        public string? Payload { get; set; }
+        public static void Write(string kind, string outcome = "Observed", long? chatId = null,
+            INode? node = null, int? messageId = null, string? content = null, string? payload = null,
+            string? operationId = null, bool? saveRequested = null, Exception? error = null)
+        {
+            var journal = BotConfig.Journal;
+            var update = Current.Value;
+            journal.Write(journal.NewEvent(kind, outcome, operationId,
+                chatId ?? update?.ChatId, update?.UserId, messageId, update?.UpdateId,
+                node?.Id, node?.GetType().Name, content, payload, saveRequested, error));
+        }
+
+        public static void Transition(INode from, INode? to, long chatId) =>
+            Write("NodeTransition", chatId: chatId, node: from, payload: to?.Id);
+
+        // Write the attempt before calling Telegram. Do not retry an uncertain
+        // response (e.g. Telegram sent the message but the connection failed).
+        public static async Task<T> ApiAsync<T>(string kind, Func<Task<T>> action,
+            long? chatId = null, INode? node = null, int? messageId = null,
+            string? content = null, string? payload = null, bool? saveRequested = null)
+        {
+            var operation = Guid.NewGuid().ToString("N");
+            Write(kind, "Started", chatId, node, messageId, content, payload, operation, saveRequested);
+            T result;
+            try { result = await action(); }
+            catch (Exception ex)
+            {
+                Write(kind, ex is OperationCanceledException ? "Cancelled" : "Failed", chatId, node,
+                    messageId, content, payload, operation, saveRequested, ex);
+                throw;
+            }
+            // Keep the actual message ID and returned content, not a guessed ID.
+            if (result is Message sent)
+                Write(kind, "Succeeded", chatId, node, sent.Id, content,
+                    JsonSerializer.Serialize(sent, JsonOptions), operation, saveRequested);
+            else Write(kind, "Succeeded", chatId, node, messageId, content, payload, operation, saveRequested);
+            return result;
+        }
+
+        public static Task<Message> SendAsync(ITelegramBotClient bot, long chatId, string text,
+            INode node, CancellationToken ct, InlineKeyboardMarkup? markup = null,
+            bool? saveRequested = null, string kind = "MessageSend") =>
+            ApiAsync(kind, () => bot.SendMessage(chatId, text, replyMarkup: markup, cancellationToken: ct),
+                chatId, node, content: text, payload: markup is null ? null : JsonSerializer.Serialize(markup, JsonOptions),
+                saveRequested: saveRequested);
+
+        public static void ScheduleDelete(ITelegramBotClient bot, long chatId, int messageId,
+            INode node, int seconds, CancellationToken ct)
+        {
+            Write("MessageDeleteScheduled", chatId: chatId, node: node, messageId: messageId,
+                payload: seconds.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            lock (DeleteLock)
+            {
+                Deletes.RemoveAll(task => task.IsCompleted);
+                Deletes.Add(DeleteLaterAsync());
+            }
+
+            async Task DeleteLaterAsync()
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(seconds), ct); }
+                catch (OperationCanceledException ex)
+                {
+                    try { Write("MessageDelete", "Cancelled", chatId, node, messageId, error: ex); }
+                    catch (Exception dbError) { Console.Error.WriteLine($"Deletion journal failed ({dbError.GetType().Name})."); }
+                    return;
+                }
+                try
+                {
+                    await ApiAsync("MessageDelete", async () =>
+                    {
+                        await bot.DeleteMessage(chatId, messageId, ct);
+                        return true;
+                    }, chatId, node, messageId);
+                }
+                catch (Exception ex) { Console.Error.WriteLine($"Scheduled deletion failed ({ex.GetType().Name})."); }
+            }
+        }
+
+        public static Task DrainDeletesAsync()
+        {
+            lock (DeleteLock) return Task.WhenAll(Deletes.ToArray());
+        }
     }
 }
