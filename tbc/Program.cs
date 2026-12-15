@@ -25,8 +25,12 @@ builder.Services.AddSingleton<DockerResourceIdentity>();
 builder.Services.AddSingleton<IBotOperationGate, PostgresBotOperationGate>();
 builder.Services.AddScoped<IDockerBotBuilder, DockerBotBuilder>();
 builder.Services.AddScoped<IContainerService, ContainerService>();
-builder.Services.AddScoped<IBotService, BotService>();
+builder.Services.AddScoped<BotService>();
+builder.Services.AddScoped<IBotService>(services => services.GetRequiredService<BotService>());
 builder.Services.AddScoped<BotBuildQueue>();
+builder.Services.AddScoped<Func<BotService>>(services => () => services.GetRequiredService<BotService>());
+builder.Services.AddScoped<BotBuildJobRunner>();
+builder.Services.AddHostedService<BotBuildWorker>();
 
 builder.WebHost.UseUrls("http://0.0.0.0:80");
 
@@ -66,12 +70,12 @@ using (var scope = app.Services.CreateScope())
     await db.Database.OpenConnectionAsync();
     try
     {
-        await db.Database.ExecuteSqlRawAsync($"SELECT pg_advisory_lock({lockKey});");
+        await db.Database.ExecuteSqlAsync($"SELECT pg_advisory_lock({lockKey});");
         await db.Database.MigrateAsync();
     }
     finally
     {
-        try { await db.Database.ExecuteSqlRawAsync($"SELECT pg_advisory_unlock({lockKey});"); } catch { /* ignore */ }
+        try { await db.Database.ExecuteSqlAsync($"SELECT pg_advisory_unlock({lockKey});"); } catch { /* ignore */ }
         await db.Database.CloseConnectionAsync();
     }
 
@@ -97,10 +101,7 @@ app.Use(async (context, next) =>
 
 // (Если нужен) app.UseCors();
 
-app.UseEndpoints(endpoints =>
-{
-    endpoints.MapControllers();
-});
+app.MapControllers();
 
 Console.WriteLine("Запуск завершён");
 app.Run();

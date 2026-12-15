@@ -8,7 +8,8 @@ using tbc.Models.Requests;
 namespace tbc.Services;
 
 // PostgreSQL-backed queue storage. Use a fresh DI scope for each worker operation.
-// This patch does not yet connect the synchronous BotService/API to the queue.
+// Enqueue is a storage primitive: production callers must hold the bot operation gate
+// through publication. The worker claims only after acquiring the same gate.
 public sealed class BotBuildQueue(AppDbContext db)
 {
     public async Task<BotBuildJobDto> EnqueueAsync(int botId, int schemaId, string kind,
@@ -64,35 +65,49 @@ public sealed class BotBuildQueue(AppDbContext db)
                 j.CreatedAt, j.UpdatedAt, j.StartedAt, j.FinishedAt, j.FailedStage, j.Error))
             .SingleOrDefaultAsync(cancellationToken);
 
+    internal static async Task ThrowIfActiveAsync(AppDbContext db, int botId)
+    {
+        if (await db.BotBuildJobs.AsNoTracking().AnyAsync(j => j.BotId == botId &&
+            (j.Status == BotBuildJobStatus.Queued || j.Status == BotBuildJobStatus.Generating ||
+             j.Status == BotBuildJobStatus.Building || j.Status == BotBuildJobStatus.Deploying)))
+            throw new BotOperationBusyException(botId);
+    }
+
+    internal Task<List<QueuedBotBuild>> PeekQueuedAsync(int limit, CancellationToken cancellationToken) =>
+        db.BotBuildJobs.AsNoTracking().Where(j => j.Status == BotBuildJobStatus.Queued)
+            .OrderBy(j => j.CreatedAt).ThenBy(j => j.Id)
+            .Take(limit).Select(j => new QueuedBotBuild(j.Id, j.BotId))
+            .ToListAsync(cancellationToken);
+
+    internal async Task<BotBuildJob?> TryClaimAsync(QueuedBotBuild candidate, CancellationToken cancellationToken)
+    {
+        var claimId = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        cancellationToken.ThrowIfCancellationRequested();
+        var changed = await db.BotBuildJobs.Where(j => j.Id == candidate.Id && j.BotId == candidate.BotId
+                && j.Status == BotBuildJobStatus.Queued)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(j => j.Status, BotBuildJobStatus.Generating)
+                .SetProperty(j => j.ClaimId, (Guid?)claimId)
+                .SetProperty(j => j.StartedAt, (DateTime?)now)
+                .SetProperty(j => j.UpdatedAt, now), CancellationToken.None);
+        if (changed == 0) return null;
+
+        // After the compare-and-set, finish reading the claim even during shutdown.
+        // If the DB connection fails here, leave the executing row for reconciliation.
+        return await db.BotBuildJobs.AsNoTracking()
+            .SingleAsync(j => j.Id == candidate.Id && j.ClaimId == claimId, CancellationToken.None);
+    }
+
+    // Low-level queue smoke checks use this method to exercise atomic claims.
+    // The production runner uses PeekQueuedAsync/TryClaimAsync under the bot gate.
     public async Task<BotBuildJob?> ClaimNextAsync(CancellationToken cancellationToken = default)
     {
-        // FIFO selection, then compare-and-set in a single UPDATE. Only one replica
-        // can change a given row from Queued to Generating. A loser tries the next row.
-        // No transaction or DB lock is held for the duration of a Docker build.
         while (true)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var id = await db.BotBuildJobs.AsNoTracking()
-                .Where(j => j.Status == BotBuildJobStatus.Queued)
-                .OrderBy(j => j.CreatedAt).ThenBy(j => j.Id)
-                .Select(j => (long?)j.Id).FirstOrDefaultAsync(cancellationToken);
-            if (id is null) return null;
-
-            var claimId = Guid.NewGuid();
-            var now = DateTime.UtcNow;
-            cancellationToken.ThrowIfCancellationRequested();
-            var changed = await db.BotBuildJobs.Where(j => j.Id == id.Value && j.Status == BotBuildJobStatus.Queued)
-                .ExecuteUpdateAsync(setters => setters
-                    .SetProperty(j => j.Status, BotBuildJobStatus.Generating)
-                    .SetProperty(j => j.ClaimId, (Guid?)claimId)
-                    .SetProperty(j => j.StartedAt, (DateTime?)now)
-                    .SetProperty(j => j.UpdatedAt, now), CancellationToken.None);
-            if (changed == 0) continue;
-
-            // After a successful claim, do not use a cancelled request token to read
-            // back the claimed item. The worker must settle or recover the job.
-            var job = await db.BotBuildJobs.AsNoTracking()
-                .SingleOrDefaultAsync(j => j.Id == id.Value && j.ClaimId == claimId, CancellationToken.None);
+            var candidates = await PeekQueuedAsync(1, cancellationToken);
+            if (candidates.Count == 0) return null;
+            var job = await TryClaimAsync(candidates[0], cancellationToken);
             if (job is not null) return job;
         }
     }
@@ -144,3 +159,5 @@ public sealed class BotBuildQueue(AppDbContext db)
     private static BotBuildJobDto ToDto(BotBuildJob j) => new(j.Id, j.BotId, j.SchemaId, j.Kind,
         j.Status, j.CreatedAt, j.UpdatedAt, j.StartedAt, j.FinishedAt, j.FailedStage, j.Error);
 }
+
+internal sealed record QueuedBotBuild(long Id, int BotId);

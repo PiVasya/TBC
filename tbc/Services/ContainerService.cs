@@ -59,7 +59,7 @@ namespace tbc.Services
                 .Select(c => new ContainerDto
                 {
                     Id = c.ID,
-                    Name = c.Names.FirstOrDefault()?.TrimStart('/'),
+                    Name = c.Names?.FirstOrDefault()?.TrimStart('/') ?? c.ID,
                     Image = c.Image,
                     Status = c.State
                 }).ToList();
@@ -205,6 +205,7 @@ namespace tbc.Services
             await using var lease = await _gate.AcquireAsync(botId.Value);
             if (await GetRegisteredBotIdAsync(id) != botId)
                 return false;
+            await BotBuildQueue.ThrowIfActiveAsync(_db, botId.Value);
             try
             {
                 if (!await MatchesDockerContainerAsync(id, botId.Value))

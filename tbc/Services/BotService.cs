@@ -78,6 +78,7 @@ namespace tbc.Services
         public async Task<BotDto?> UpdateAsync(int id, UpdateBotRequest req)
         {
             await using var lease = await _gate.AcquireAsync(id);
+            await BotBuildQueue.ThrowIfActiveAsync(_db, id);
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null) return null;
 
@@ -98,6 +99,7 @@ namespace tbc.Services
         public async Task<bool> DeleteAsync(int id)
         {
             await using var lease = await _gate.AcquireAsync(id);
+            await BotBuildQueue.ThrowIfActiveAsync(_db, id);
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null) return false;
 
@@ -120,6 +122,7 @@ namespace tbc.Services
         public async Task<bool> StopAsync(int id)
         {
             await using var lease = await _gate.AcquireAsync(id);
+            await BotBuildQueue.ThrowIfActiveAsync(_db, id);
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null || string.IsNullOrEmpty(bot.ContainerId)) return false;
 
@@ -146,22 +149,24 @@ namespace tbc.Services
         public async Task<bool> StartAsync(int id)
         {
             await using var lease = await _gate.AcquireAsync(id);
+            await BotBuildQueue.ThrowIfActiveAsync(_db, id);
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null) return false;
 
-            return (await RestartContainerAsync(bot)) is null;
+            return (await RestartContainerAsync(bot)).Error is null;
         }
 
         public async Task<BotDto?> RebuildAsync(int id, UpdateBotRequest req)
         {
             await using var lease = await _gate.AcquireAsync(id);
+            await BotBuildQueue.ThrowIfActiveAsync(_db, id);
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null) return null;
 
             // Apply the requested settings only if the new version is successfully started.
-            var error = await RestartContainerAsync(bot, req);
-            if (error is not null)
-                throw new BotDeploymentException(error);
+            var result = await RestartContainerAsync(bot, req);
+            if (result.Error is not null)
+                throw new BotDeploymentException(result.Error);
             return ToDto(bot);
         }
 
@@ -169,29 +174,67 @@ namespace tbc.Services
         private BotDto ToDto(BotInstance b)
             => new BotDto(b.Id, b.Name, b.Token, b.AdminId, b.ContainerId, b.Status, b.CreatedAt);
 
+        // Internal worker entry point: the runner holds the bot gate from before
+        // claim until after the terminal status is written. Do not reacquire it.
+        internal async Task<BotDeploymentOutcome> ExecuteClaimedBuildAsync(
+            BotBuildJob job, Func<string, Task> advanceStage)
+        {
+            if (job.Status != BotBuildJobStatus.Generating || job.ClaimId is null ||
+                !BotBuildJobKind.IsValid(job.Kind))
+                throw new InvalidOperationException("Invalid claimed build job.");
+
+            var bot = await _db.BotInstances.FindAsync(job.BotId)
+                ?? throw new InvalidOperationException("Claimed bot not found.");
+            var settings = new UpdateBotRequest
+            {
+                Name = job.Name, TelegramToken = job.TelegramToken, AdminId = job.AdminId
+            };
+            return await RestartContainerAsync(bot, settings, job, advanceStage);
+        }
+
         /// <summary>
-        /// Returns null on success, otherwise a safe error message for the caller.
         /// The currently registered container and its settings are unchanged if preparation fails.
+        /// A queued build uses its immutable snapshot, not the current bot settings or latest schema.
         /// </summary>
-        private async Task<string?> RestartContainerAsync(BotInstance bot, UpdateBotRequest? settings = null)
+        private async Task<BotDeploymentOutcome> RestartContainerAsync(BotInstance bot,
+            UpdateBotRequest? settings = null, BotBuildJob? job = null, Func<string, Task>? advanceStage = null)
         {
             Console.WriteLine($"[BotService] === Prepare build for BotId={bot.Id} ===");
             var oldId = bot.ContainerId;
-            BuiltBotImage image;
+            int schemaId;
+            string generatedCode, generatedProj, generatedDocker;
+
+            async Task<BotDeploymentOutcome> PreparationFailedAsync(Exception ex, string phase)
+            {
+                Console.WriteLine($"[BotService] ERROR: {phase} failed for BotId={bot.Id}: {ex.Message}");
+                if (string.IsNullOrEmpty(oldId))
+                {
+                    bot.Status = "Error";
+                    await _db.SaveChangesAsync();
+                }
+                return new($"{phase} failed; the previous container was not changed. See API logs.");
+            }
 
             try
             {
-                // Load the latest saved schema before touching the active container.
-                var schema = await _db.BotSchemas
-                    .AsNoTracking()
-                    .Where(s => s.BotInstanceId == bot.Id)
-                    .OrderByDescending(s => s.CreatedAt)
-                    .ThenByDescending(s => s.Id)
-                    .Select(s => new { s.Id, s.Content })
-                    .FirstOrDefaultAsync()
-                    ?? throw new InvalidOperationException("Schema not found");
-                var schemaJson = schema.Content;
-                Console.WriteLine($"[BotService] Loaded schema ID={schema.Id}, JSON length={schemaJson.Length}");
+                string schemaJson;
+                if (job is not null)
+                {
+                    schemaId = job.SchemaId;
+                    schemaJson = job.SchemaJson;
+                }
+                else
+                {
+                    // Only the legacy synchronous path selects the latest saved schema.
+                    var schema = await _db.BotSchemas.AsNoTracking()
+                        .Where(s => s.BotInstanceId == bot.Id)
+                        .OrderByDescending(s => s.CreatedAt).ThenByDescending(s => s.Id)
+                        .Select(s => new { s.Id, s.Content }).FirstOrDefaultAsync()
+                        ?? throw new InvalidOperationException("Schema not found");
+                    schemaId = schema.Id;
+                    schemaJson = schema.Content;
+                }
+                Console.WriteLine($"[BotService] Loaded schema ID={schemaId}, JSON length={schemaJson.Length}");
 
                 // Normalize schema for the existing generator.
                 var root = JToken.Parse(schemaJson);
@@ -212,7 +255,7 @@ namespace tbc.Services
                 Console.WriteLine($"[BotService] Clean JSON length={cleanJson.Length}");
                 // Generate the new source files.
                 Console.WriteLine($"[BotService] Calling SchemaCodeGenerator.GenerateCode...");
-                var (generatedCode, generatedProj, generatedDocker) =
+                (generatedCode, generatedProj, generatedDocker) =
                     SchemaCodeGenerator.GenerateCode(
                         schemaJson: cleanJson,
                         telegramToken: settings?.TelegramToken ?? bot.Token,
@@ -222,21 +265,36 @@ namespace tbc.Services
                 Console.WriteLine($"[BotService] GeneratedCode length={generatedCode.Length}");
                 Console.WriteLine($"[BotService] GeneratedProj length={generatedProj.Length}");
                 Console.WriteLine($"[BotService] GeneratedDocker length={generatedDocker.Length}");
-
-                image = await _builder.BuildImageAsync(
-                    bot.Id, schema.Id, generatedCode, generatedProj, generatedDocker);
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[BotService] ERROR: Preparation/build failed for BotId={bot.Id}: {ex.Message}");
-                if (string.IsNullOrEmpty(oldId))
-                {
-                    bot.Status = "Error";
-                    await _db.SaveChangesAsync();
-                }
-                // No Docker operation on the old container has occurred. Keep its ID,
-                // status and active configuration rather than reporting a successful rebuild.
-                return "Bot generation or image build failed; the previous container was not changed. See API logs.";
+                return await PreparationFailedAsync(ex, "Bot generation");
+            }
+
+            // Persist each stage before beginning its side effects. A lost claim or
+            // failed stage update must not be interpreted as permission to deploy.
+            if (advanceStage is not null)
+                await advanceStage(BotBuildJobStatus.Building);
+            BuiltBotImage image;
+            try
+            {
+                image = await _builder.BuildImageAsync(bot.Id, schemaId, generatedCode, generatedProj, generatedDocker);
+            }
+            catch (Exception ex)
+            {
+                return await PreparationFailedAsync(ex, "Image build");
+            }
+
+            try
+            {
+                if (advanceStage is not null)
+                    await advanceStage(BotBuildJobStatus.Deploying);
+            }
+            catch
+            {
+                // The build succeeded, but no deployment is authorized yet.
+                await TryCleanupAsync(bot.Id, failedImage: image);
+                throw;
             }
 
             // The new image is ready. Create a stopped replacement before touching
@@ -259,7 +317,7 @@ namespace tbc.Services
                     await _db.SaveChangesAsync();
                 }
                 await TryCleanupAsync(bot.Id, failedImage: image);
-                return "Container preparation failed; the previous container was not stopped. See API logs.";
+                return new("Container preparation failed; the previous container was not stopped. See API logs.");
             }
 
             try
@@ -318,7 +376,7 @@ namespace tbc.Services
                         return await RollbackAsync(bot, previous, candidate, image, "New container registration failed.");
                     }
                     if (persisted is null || persisted.ContainerId != candidate.ContainerId)
-                        return "Container registration is uncertain; previous container retained. See API logs.";
+                        return new("Container registration is uncertain; previous container retained. See API logs.", RequiresReconciliation: true);
                     // The save committed despite the reported failure. Accept the
                     // current values explicitly rather than reverting tracked settings.
                     _db.Entry(bot).OriginalValues.SetValues(_db.Entry(bot).CurrentValues);
@@ -327,7 +385,7 @@ namespace tbc.Services
                 catch (Exception verificationError)
                 {
                     Console.WriteLine($"[BotService] ERROR: Registration/rollback could not be confirmed: {verificationError.Message}");
-                    return "Container registration or rollback is uncertain; inspect Docker and PostgreSQL. See API logs.";
+                    return new("Container registration or rollback is uncertain; inspect Docker and PostgreSQL. See API logs.", RequiresReconciliation: true);
                 }
             }
 
@@ -343,7 +401,7 @@ namespace tbc.Services
                 }
             }
             await TryCleanupAsync(bot.Id);
-            return null;
+            return new(null);
         }
 
         private async Task TryCleanupAsync(int botId, BuiltBotImage? failedImage = null, bool deleted = false)
@@ -355,7 +413,7 @@ namespace tbc.Services
             }
         }
 
-        private async Task<string> RollbackAsync(BotInstance bot, BotDeploymentContainer? previous,
+        private async Task<BotDeploymentOutcome> RollbackAsync(BotInstance bot, BotDeploymentContainer? previous,
             BotDeploymentContainer candidate, BuiltBotImage image, string reason)
         {
             // A failed start can still leave a running container (for example if
@@ -370,7 +428,7 @@ namespace tbc.Services
                 Console.WriteLine($"[BotService] ERROR: Rollback blocked; candidate {candidate.ContainerId} could not be removed: {ex.Message}");
                 bot.Status = "Error";
                 await _db.SaveChangesAsync();
-                return reason + " Rollback blocked: replacement cleanup failed. Previous registration retained. See API logs.";
+                return new(reason + " Rollback blocked: replacement cleanup failed. Previous registration retained. See API logs.", RequiresReconciliation: true);
             }
 
             try
@@ -383,14 +441,14 @@ namespace tbc.Services
                         bot.Status = "Running";
                         await _db.SaveChangesAsync();
                         Console.WriteLine($"[BotService] Restored previous container {previous.ContainerId}");
-                        return reason + " Previous container restored. See API logs.";
+                        return new(reason + " Previous container restored. See API logs.");
                     }
                     catch (Exception ex)
                     {
                         Console.WriteLine($"[BotService] ERROR: Rollback could not restore {previous.ContainerId}: {ex.Message}");
                         bot.Status = "Error";
                         await _db.SaveChangesAsync();
-                        return reason + " Previous container could not be restored; its registration was retained. See API logs.";
+                        return new(reason + " Previous container could not be restored; its registration was retained. See API logs.");
                     }
                 }
 
@@ -398,7 +456,7 @@ namespace tbc.Services
                 // side effect of a failed deployment. Keep its original registration.
                 bot.Status = previous is null ? "Error" : "Stopped";
                 await _db.SaveChangesAsync();
-                return reason + " Replacement removed; no previously running container to restore. See API logs.";
+                return new(reason + " Replacement removed; no previously running container to restore. See API logs.");
             }
             finally
             {
@@ -407,6 +465,8 @@ namespace tbc.Services
             }
         }
     }
+
+    internal sealed record BotDeploymentOutcome(string? Error, bool RequiresReconciliation = false);
 
     public sealed class BotDeploymentException : Exception
     {

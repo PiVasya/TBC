@@ -36,13 +36,13 @@ try
     int bot1, bot2, schema1, schema2, newerSchema;
     await using (var db = OpenDb())
     {
-        // First migrate to the state before patch 006 and insert existing data.
-        await db.GetService<IMigrator>().MigrateAsync("20261214010000_BotImageHistory");
+        // Apply the current migration chain to an empty isolated schema.
+        await db.Database.MigrateAsync();
         (bot1, schema1) = await SeedAsync(db, "first", "test-token-1");
         (bot2, schema2) = await SeedAsync(db, "second", "test-token-2");
         await db.Database.MigrateAsync();
         Require(!db.Database.HasPendingModelChanges(), "Migration snapshot does not match model.");
-        Require(await db.BotInstances.CountAsync() == 2, "Migration lost existing bots.");
+        Require(await db.BotInstances.CountAsync() == 2, "Reapplying migrations lost existing bots.");
         Require(await db.BotBuildJobs.CountAsync() == 0, "New queue must be empty.");
     }
 
@@ -143,9 +143,19 @@ try
         db.Remove(bot);
         await db.SaveChangesAsync();
         Require(!await db.BotBuildJobs.AnyAsync(j => j.BotId == bot1), "Deleted bot left queue rows.");
-        await db.GetService<IMigrator>().MigrateAsync("20261214010000_BotImageHistory");
-        Require(await db.BotInstances.CountAsync() == 1, "Down migration lost existing bot.");
+        Require(await db.BotInstances.CountAsync() == 1, "Deleting one bot removed another bot.");
+    }
+    await WorkerSmoke.RunAsync(OpenDb);
+
+    // The squashed initial migration creates all tables. A downgrade to zero
+    // intentionally drops them, so run this only in the isolated test schema.
+    await using (var db = OpenDb())
+    {
+        await db.GetService<IMigrator>().MigrateAsync(Migration.InitialDatabase);
+        Require(!(await db.Database.GetAppliedMigrationsAsync()).Any(), "Downgrade did not remove migration history entries.");
         await db.Database.MigrateAsync();
+        Require(!db.Database.HasPendingModelChanges(), "Recreated migration snapshot does not match model.");
+        Require(await db.BotInstances.CountAsync() == 0, "Recreated bot table is not empty.");
         Require(await db.BotBuildJobs.CountAsync() == 0, "Recreated queue is not empty.");
     }
     Console.WriteLine("BotBuildQueue smoke checks passed.");
