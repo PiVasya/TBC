@@ -16,13 +16,15 @@ namespace tbc.Services
         private readonly IContainerService _containers;
         private readonly AppDbContext _db;
         private readonly string _templatesPath;
+        private readonly OperationTrace? _trace;
 
         public DockerBotBuilder(DockerResourceIdentity identity, IContainerService containers,
-            AppDbContext db, IWebHostEnvironment env)
+            AppDbContext db, IWebHostEnvironment env, OperationTrace? trace = null)
         {
             _identity = identity;
             _containers = containers;
             _db = db;
+            _trace = trace;
             _templatesPath = Path.Combine(env.ContentRootPath, "Templates");
             _networkName = identity.NetworkName;
             Console.WriteLine($"[DockerBotBuilder] Using compose network: {_networkName}");
@@ -55,6 +57,7 @@ namespace tbc.Services
                 await File.WriteAllTextAsync(Path.Combine(basePath, "Dockerfile"), botDocker);
                 CopyStorageSource(_templatesPath, basePath);
                 CopyWebSource(_templatesPath, basePath);
+                _trace?.Advance(4);
 
                 Console.WriteLine("[DockerBotBuilder] Building image...");
                 await RunProcessOrThrow("docker", new[] { "build" }.Concat(labels)

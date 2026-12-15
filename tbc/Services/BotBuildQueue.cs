@@ -41,10 +41,17 @@ public sealed class BotBuildQueue(AppDbContext db)
 
         // SaveChanges can participate in the caller's transaction (e.g. creating a bot,
         // its first schema and its job together). The unique index handles enqueue races.
+        // NOTIFY is transactional. A worker must never wake for a partially
+        // published job, and an accepted job must not be committed without its
+        // wakeup. Create/Rebuild already own a transaction; Start may not.
+        await using var transaction = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         db.BotBuildJobs.Add(job);
         try
         {
             await db.SaveChangesAsync(cancellationToken);
+            await db.Database.ExecuteSqlRawAsync("SELECT pg_notify('tbc_build_queue', '')", cancellationToken);
+            if (transaction is not null) await transaction.CommitAsync(cancellationToken);
         }
         catch (DbUpdateException ex) when (ex.InnerException is PostgresException pg
             && pg.SqlState == PostgresErrorCodes.UniqueViolation

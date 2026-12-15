@@ -4,6 +4,9 @@ using System.Linq;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Channels;
+using Microsoft.AspNetCore.Http.Features;
+using GeneratedBot.Storage;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -16,7 +19,7 @@ namespace GeneratedBot.Web;
 internal static class BotDashboard
 {
     internal static WebApplication Create(string path, int botId, int schemaId, string instance,
-        Func<CancellationToken, Task>? polling = null, int port = 8080, bool loopback = false)
+        Func<CancellationToken, Task>? polling = null, int port = 8080, bool loopback = false, BotJournal? journal = null)
     {
         if (string.IsNullOrWhiteSpace(instance)) throw new InvalidOperationException("Web route identity is missing.");
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -62,6 +65,7 @@ internal static class BotDashboard
         app.MapGet("/dashboard.css", () => Asset("dashboard.css", "text/css; charset=utf-8"));
         app.MapGet("/dashboard.js", () => Asset("dashboard.js", "text/javascript; charset=utf-8"));
         app.MapGet("/api/info", () => Results.Ok(new { botId, schemaId }));
+        app.MapGet("/api/live", (HttpContext context) => StreamChanges(context, journal));
         app.MapGet("/api/overview", (int? hours) => ValidHours(hours)
             ? Results.Ok(store.Overview(hours ?? 24)) : Bad());
         app.MapGet("/api/events", (int? hours, long? before, string? kind, string? outcome, string? search) =>
@@ -88,6 +92,59 @@ internal static class BotDashboard
             if (!maintenance.Wait(0)) return Results.Conflict(new { error = "Another maintenance operation is running." });
             try { return action(); }
             finally { maintenance.Release(); }
+        }
+    }
+
+    private static async Task StreamChanges(HttpContext context, BotJournal? journal)
+    {
+        var response = context.Response;
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted,
+            context.RequestServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping);
+        var ct = shutdown.Token;
+        response.ContentType = "text/event-stream; charset=utf-8";
+        response.Headers["Cache-Control"] = "no-cache, no-store, no-transform";
+        response.Headers["X-Accel-Buffering"] = "no";
+        context.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+        // One dirty bit per client: a burst of committed writes needs only one
+        // fresh view of SQLite, never an unbounded queue of journal contents.
+        var changes = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
+        {
+            SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.DropWrite
+        });
+        void Changed() => changes.Writer.TryWrite(true);
+        if (journal is not null) journal.Changed += Changed;
+        try
+        {
+            // Subscribe first, then synchronize. Writes during synchronization
+            // remain pending. A reconnect always gets a fresh snapshot signal.
+            await response.WriteAsync("retry: 2000\n\nevent: change\ndata: {}\n\n", ct);
+            await response.Body.FlushAsync(ct);
+            while (!ct.IsCancellationRequested)
+            {
+                using var heartbeat = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                heartbeat.CancelAfter(TimeSpan.FromSeconds(15));
+                try
+                {
+                    if (!await changes.Reader.WaitToReadAsync(heartbeat.Token)) break;
+                    if (changes.Reader.TryRead(out _))
+                    {
+                        await response.WriteAsync("event: change\ndata: {}\n\n", ct);
+                        await response.Body.FlushAsync(ct);
+                    }
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    await response.WriteAsync(": heartbeat\n\n", ct);
+                    await response.Body.FlushAsync(ct);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (IOException) { }
+        finally
+        {
+            if (journal is not null) journal.Changed -= Changed;
+            changes.Writer.TryComplete();
         }
     }
 

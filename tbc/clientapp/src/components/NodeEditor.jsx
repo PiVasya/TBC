@@ -22,7 +22,9 @@ export default function NodeEditor({
     initialAdminId,
     onBack,
     onCreated,
-    onRebuilt
+    onRebuilt,
+    onOperationStart,
+    onOperationError
 }) {
     const [name, setName] = useState(initialName);
     const [token, setToken] = useState(initialToken);
@@ -88,19 +90,21 @@ export default function NodeEditor({
     const handleSave = async () => {
         if (!dirty || saving) return;
         setSaving(true);
+        const operationId = onOperationStart?.(botId ? 'Rebuild' : 'Create', name, botId);
         try {
             if (!botId) {
                 const job = await createBot({ name, telegramToken: token, adminId, schema: { nodes, edges } });
-                onCreated(job);
+                onCreated(job, operationId);
             } else {
                 const job = await rebuildBot(botId, {
                     name, telegramToken: token, adminId, schema: { nodes, edges }
                 });
-                onRebuilt(job);
+                onRebuilt(job, operationId);
             }
             setDirty(false);
         } catch (e) {
-            alert('Не удалось сохранить или пересобрать бота: ' + e.message);
+            if (operationId != null && onOperationError) onOperationError(operationId, e);
+            else alert('Не удалось сохранить или пересобрать бота: ' + e.message);
         } finally {
             setSaving(false);
         }

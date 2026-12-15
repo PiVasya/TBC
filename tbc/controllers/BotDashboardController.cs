@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Encodings.Web;
 using Docker.DotNet;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.EntityFrameworkCore;
 using tbc.Data;
 using tbc.Services;
@@ -40,7 +41,8 @@ public sealed class BotDashboardController(AppDbContext db, DockerResourceIdenti
 
         try
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
+                HttpContext.RequestServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping);
             timeout.CancelAfter(path == "api/db/backup" ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(30));
             var ct = timeout.Token;
             var dockerUri = Environment.OSVersion.Platform == PlatformID.Win32NT
@@ -84,7 +86,7 @@ public sealed class BotDashboardController(AppDbContext db, DockerResourceIdenti
             { await Error(502, "Недопустимое перенаправление панели."); return; }
             // Fixed endpoints and types, no upstream cookies, redirects or CORS headers.
             var expected = path switch { "" => "text/html", "dashboard.css" => "text/css", "dashboard.js" => "text/javascript",
-                "api/db/backup" => "application/octet-stream", _ => "application/json" };
+                "api/db/backup" => "application/octet-stream", "api/live" => "text/event-stream", _ => "application/json" };
             if (response.IsSuccessStatusCode && response.Content.Headers.ContentType?.MediaType != expected)
             { await Error(502, "Некорректный ответ панели."); return; }
             if (path == "api/info" && response.IsSuccessStatusCode)
@@ -98,7 +100,28 @@ public sealed class BotDashboardController(AppDbContext db, DockerResourceIdenti
             Response.ContentType = response.Content.Headers.ContentType?.ToString() ?? "text/plain; charset=utf-8";
             if (path == "api/db/backup" && response.IsSuccessStatusCode)
                 Response.Headers["Content-Disposition"] = $"attachment; filename=bot-{botId}-{DateTime.UtcNow:yyyyMMdd-HHmmss}.db";
-            await response.Content.CopyToAsync(Response.Body, ct);
+            if (path == "api/live" && response.IsSuccessStatusCode)
+            {
+                // The ordinary request timeout protects only connection/headers.
+                // A verified SSE stream is long-lived and is cancelled by the
+                // browser disconnect or upstream container shutdown instead.
+                timeout.CancelAfter(Timeout.InfiniteTimeSpan);
+                Response.Headers["X-Accel-Buffering"] = "no";
+                Response.Headers["Cache-Control"] = "no-cache, no-store, no-transform";
+                HttpContext.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+                await using var stream = await response.Content.ReadAsStreamAsync(ct);
+                var buffer = new byte[8192];
+                await Response.StartAsync(ct);
+                int read;
+                while ((read = await stream.ReadAsync(buffer.AsMemory(), ct)) != 0)
+                {
+                    await Response.Body.WriteAsync(buffer.AsMemory(0, read), ct);
+                    await Response.Body.FlushAsync(ct);
+                }
+            }
+            else if (path == "api/live")
+                await Error(503, "Поток панели временно недоступен.");
+            else await response.Content.CopyToAsync(Response.Body, ct);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
             (ex is DockerApiException or HttpRequestException or OperationCanceledException or IOException or InvalidOperationException))
@@ -110,6 +133,17 @@ public sealed class BotDashboardController(AppDbContext db, DockerResourceIdenti
 
     private async Task Error(int status, string message)
     {
+        if (Request.Path.Value?.EndsWith("/api/live", StringComparison.Ordinal) == true)
+        {
+            // EventSource treats non-200 responses as fatal. A closed SSE
+            // response with retry lets it reconnect after a bot redeployment.
+            Response.StatusCode = 200;
+            Response.ContentType = "text/event-stream; charset=utf-8";
+            Response.Headers["X-Accel-Buffering"] = "no";
+            await Response.WriteAsync("retry: 2000\n\nevent: unavailable\ndata: {}\n\n", HttpContext.RequestAborted);
+            await Response.Body.FlushAsync(HttpContext.RequestAborted);
+            return;
+        }
         Response.StatusCode = status;
         if (Request.Path.Value?.TrimEnd('/') == $"/bots/{RouteData.Values["botId"]}")
         {

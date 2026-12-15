@@ -145,6 +145,31 @@ try
         Require(!await db.BotBuildJobs.AnyAsync(j => j.BotId == bot1), "Deleted bot left queue rows.");
         Require(await db.BotInstances.CountAsync() == 1, "Deleting one bot removed another bot.");
     }
+    // Verify a real PostgreSQL wakeup is delivered only after transaction commit.
+    await using (var listener = new NpgsqlConnection(isolated.ConnectionString))
+    {
+        await listener.OpenAsync();
+        var notifications = 0;
+        listener.Notification += (_, notification) => { if (notification.Channel == BuildWakeSignal.Channel) notifications++; };
+        await using (var listen = new NpgsqlCommand("LISTEN tbc_build_queue", listener)) await listen.ExecuteNonQueryAsync();
+        await using (var db = OpenDb())
+        {
+            var (bot, schema) = await SeedAsync(db, "notification", "test-notification-token");
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            await new BotBuildQueue(db).EnqueueAsync(bot, schema, BotBuildJobKind.Start);
+            Require(!await listener.WaitAsync(TimeSpan.FromMilliseconds(150)), "Notification escaped before transaction commit.");
+            await transaction.CommitAsync();
+            Require(await listener.WaitAsync(TimeSpan.FromSeconds(5)) && notifications == 1, "No PostgreSQL wakeup after commit.");
+            await using var cancelDb = OpenDb();
+            var jobId = await cancelDb.BotBuildJobs.Where(j => j.BotId == bot).Select(j => j.Id).SingleAsync();
+            Require(await new BotBuildQueue(cancelDb).TryCancelQueuedAsync(jobId), "Cannot cancel wakeup fixture.");
+        }
+        var wake = new BuildWakeSignal();
+        var before = wake.Next;
+        wake.Pulse();
+        Require(before.IsCompleted && !wake.Next.IsCompleted, "Queue wakeup must not be lost during a scan.");
+    }
+    Console.WriteLine("PostgreSQL transactional notification and queue wakeup smoke checks passed.");
     await WorkerSmoke.RunAsync(OpenDb);
     await SubmissionSmoke.RunAsync(OpenDb);
 

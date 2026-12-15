@@ -28,8 +28,9 @@ export function createBot(data) {
     return acceptBuild(BASE, data);
 }
 
-export async function deleteBot(id) {
-    await checkResponse(await fetch(`${BASE}/${id}`, { method: 'DELETE' }));
+export async function deleteBot(id, operationId) {
+    await checkResponse(await fetch(`${BASE}/${id}`, { method: 'DELETE',
+        ...(operationId ? { headers: { 'X-TBC-Operation-Id': operationId } } : {}) }));
 }
 
 export async function updateBot(id, { name, telegramToken, adminId }) {
@@ -48,8 +49,9 @@ export function startBot(id) {
     return acceptBuild(`${BASE}/${id}/start`);
 }
 
-export async function stopBot(id) {
-    await checkResponse(await fetch(`${BASE}/${id}/stop`, { method: 'POST' }));
+export async function stopBot(id, operationId) {
+    await checkResponse(await fetch(`${BASE}/${id}/stop`, { method: 'POST',
+        ...(operationId ? { headers: { 'X-TBC-Operation-Id': operationId } } : {}) }));
 }
 
 // A new schema and its job are submitted in one HTTP request. An existing

@@ -27,8 +27,14 @@ builder.Services.AddHttpClient("BotDashboard", client => client.Timeout = Timeou
         AllowAutoRedirect = false, UseCookies = false, UseProxy = false,
         ConnectTimeout = TimeSpan.FromSeconds(5), PooledConnectionLifetime = TimeSpan.Zero
     });
+builder.Services.AddSingleton<LiveEvents>();
+builder.Services.AddScoped<OperationTrace>();
+builder.Services.AddHostedService<DockerEventsWorker>();
 builder.Services.AddSingleton<DockerResourceIdentity>();
-builder.Services.AddSingleton<IBotOperationGate, PostgresBotOperationGate>();
+builder.Services.AddSingleton<PostgresBotOperationGate>();
+builder.Services.AddSingleton<IBotOperationGate>(services => services.GetRequiredService<PostgresBotOperationGate>());
+builder.Services.AddSingleton<BuildWakeSignal>();
+builder.Services.AddHostedService<PostgresQueueListener>();
 builder.Services.AddScoped<IDockerBotBuilder, DockerBotBuilder>();
 builder.Services.AddScoped<IContainerService, ContainerService>();
 builder.Services.AddScoped<BotService>();
@@ -113,6 +119,7 @@ app.Use(async (context, next) =>
 
 // (Если нужен) app.UseCors();
 
+app.MapGet("/api/live", (HttpContext context, LiveEvents live) => live.StreamAsync(context));
 app.MapControllers();
 
 Console.WriteLine("Запуск завершён");

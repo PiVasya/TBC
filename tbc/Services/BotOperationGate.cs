@@ -16,7 +16,16 @@ public sealed class PostgresBotOperationGate(IConfiguration configuration) : IBo
 {
     private const int LockNamespace = 1413628721;
 
-    public async Task<IAsyncDisposable> AcquireAsync(int botId)
+    public Task<IAsyncDisposable> AcquireAsync(int botId) => AcquireCoreAsync(botId, false, CancellationToken.None);
+
+    // Workers may wait for a busy gate without repeatedly querying PostgreSQL.
+    // HTTP mutations still fail fast via pg_try_advisory_lock.
+    public async Task WaitForAvailabilityAsync(int botId, CancellationToken cancellationToken)
+    {
+        await using var lease = await AcquireCoreAsync(botId, true, cancellationToken);
+    }
+
+    private async Task<IAsyncDisposable> AcquireCoreAsync(int botId, bool wait, CancellationToken cancellationToken)
     {
         var connectionString = new NpgsqlConnectionStringBuilder(
             configuration.GetConnectionString("Default")
@@ -28,12 +37,17 @@ public sealed class PostgresBotOperationGate(IConfiguration configuration) : IBo
         var connection = new NpgsqlConnection(connectionString.ConnectionString);
         try
         {
-            await connection.OpenAsync();
+            await connection.OpenAsync(cancellationToken);
             await using var command = new NpgsqlCommand(
-                "SELECT pg_try_advisory_lock(@ns, @bot)", connection);
+                wait ? "SELECT pg_advisory_lock(@ns, @bot)" : "SELECT pg_try_advisory_lock(@ns, @bot)", connection);
             command.Parameters.AddWithValue("ns", LockNamespace);
             command.Parameters.AddWithValue("bot", botId);
-            if (await command.ExecuteScalarAsync() is not true)
+            if (wait)
+            {
+                command.CommandTimeout = 0;
+                await command.ExecuteNonQueryAsync(cancellationToken);
+            }
+            else if (await command.ExecuteScalarAsync(cancellationToken) is not true)
                 throw new BotOperationBusyException(botId);
             // Closing the dedicated session releases the advisory lock.
             return connection;

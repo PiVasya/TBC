@@ -47,7 +47,8 @@
         database: ['База данных', 'Управление базой данных', 'Локальная SQLite, обслуживание и резервное копирование.']
     };
     const statuses = { Observed: 'Зафиксировано', Succeeded: 'Успешно', Started: 'Начато', Failed: 'Ошибка', Cancelled: 'Отменено' };
-    let controller, timer, requestGeneration = 0;
+    let controller, requestGeneration = 0, refreshing = false, dirty = false;
+    let streamReady = false;
     let detailController;
 
     function setConnection(ok) {
@@ -198,7 +199,8 @@
         } catch(e) { if(!signal.aborted) $('detail-body').replaceChildren(el('p',e.message)); }
     }
     async function refresh() {
-        clearTimeout(timer); controller?.abort(); controller = new AbortController();
+        controller?.abort(); controller = new AbortController();
+        refreshing = true; dirty = false;
         const signal = controller.signal, generation=++requestGeneration, tab=state.tab;
         $('refresh').disabled=true;
         try {
@@ -216,9 +218,14 @@
             if(tab==='events') renderEvents(data);
             if(tab==='users') renderUsers(data);
             if(tab==='database') renderDatabase(data,page);
-            showError(''); setConnection(true); set('updated-at',`Обновлено: ${new Date().toLocaleTimeString('ru-RU')}`);
+            showError(''); setConnection(streamReady); set('updated-at',`Обновлено: ${new Date().toLocaleTimeString('ru-RU')}`);
         } catch(e) { if(generation===requestGeneration && !signal.aborted) { showError(`${e.message} Последние показанные данные могут быть устаревшими.`); setConnection(false); } }
-        finally { if(generation===requestGeneration) { $('refresh').disabled=false; if(tab==='overview') timer=setTimeout(refresh,10000); } }
+        finally {
+            if(generation===requestGeneration) {
+                refreshing=false; $('refresh').disabled=false;
+                if(dirty) refresh();
+            }
+        }
     }
     async function maintain(action) {
         $('integrity').disabled=$('checkpoint').disabled=true;
@@ -253,5 +260,37 @@
     $('close-detail').addEventListener('click',()=>$('event-detail').close());
     $('event-detail').addEventListener('close',()=>detailController?.abort());
     for (const id of ['events-prev','events-next','users-prev','users-next','db-prev','db-next']) $(id).disabled=true;
+    // The browser reconnects EventSource itself. No timer-driven HTTP reads.
+    let source, reconnect, pageHidden=false;
+    function onChange() {
+        streamReady=true; setConnection(true);
+        // Keep historical pages stable while the user is browsing them.
+        if (state.tab==='events' && state.cursors.length>1 ||
+            state.tab==='users' && state.userOffset>0 ||
+            state.tab==='database' && state.dbOffset>0) return;
+        if(refreshing) dirty=true; else refresh();
+    }
+    function disconnected() {
+        streamReady=false; setConnection(false);
+        showError('Поток событий недоступен. Переподключаемся; показаны последние полученные данные.');
+    }
+    function connect() {
+        if(pageHidden) return;
+        source?.close();
+        source = new EventSource('api/live');
+        source.addEventListener('change', onChange);
+        source.addEventListener('unavailable', disconnected);
+        source.onerror=() => {
+            disconnected();
+            if(source.readyState===2 && !pageHidden) {
+                source.close(); clearTimeout(reconnect);
+                reconnect=setTimeout(connect,2000); // transport reconnect only
+            }
+        };
+    }
+    window.addEventListener('pagehide', () => { pageHidden=true; dirty=false; clearTimeout(reconnect); source?.close(); controller?.abort(); });
+    window.addEventListener('pageshow', event => { pageHidden=false; if(event.persisted) connect(); });
+    connect();
+    // Manual refresh and tab/filter changes remain ordinary GET requests.
     refresh();
 })();

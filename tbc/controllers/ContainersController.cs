@@ -10,7 +10,8 @@ namespace tbc.Controllers
     public class ContainersController : ControllerBase
     {
         private readonly IContainerService _svc;
-        public ContainersController(IContainerService svc) => _svc = svc;
+        private readonly LiveEvents? _live;
+        public ContainersController(IContainerService svc, LiveEvents? live = null) { _svc = svc; _live = live; }
 
         // GET /api/containers
         [HttpGet]
@@ -24,6 +25,7 @@ namespace tbc.Controllers
             if (!await _svc.StartContainerAsync(id))
                 return NotFound(new { error = "Bot container not found" });
 
+            _live?.Invalidate("containers");
             return NoContent();
         }
 
@@ -34,6 +36,7 @@ namespace tbc.Controllers
             if (!await _svc.StopContainerAsync(id))
                 return NotFound(new { error = "Bot container not found" });
 
+            _live?.Invalidate("containers");
             return NoContent();
         }
 
@@ -44,6 +47,7 @@ namespace tbc.Controllers
             if (!await _svc.RemoveContainerAsync(id))
                 return NotFound(new { error = "Bot container not found" });
 
+            _live?.Invalidate("containers");
             return NoContent();
         }
     }

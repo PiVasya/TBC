@@ -16,7 +16,7 @@ public static class BotDashboardRoute
     private static readonly HashSet<string> GetPaths = new(StringComparer.Ordinal)
     {
         "", "dashboard.css", "dashboard.js", "api/info", "api/overview", "api/events", "api/event",
-        "api/users", "api/db", "api/db/rows", "api/db/integrity", "api/db/backup"
+        "api/users", "api/live", "api/db", "api/db/rows", "api/db/integrity", "api/db/backup"
     };
 
     public static bool Allows(string method, string path) =>

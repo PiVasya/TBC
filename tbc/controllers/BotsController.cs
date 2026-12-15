@@ -13,16 +13,23 @@ namespace tbc.Controllers
         private readonly IBotService _botService;
         private readonly BotBuildSubmission _submission;
         private readonly BotBuildQueue _queue;
+        private readonly LiveEvents? _live;
+        private readonly OperationTrace? _trace;
 
-        public BotsController(IBotService botService, BotBuildSubmission submission, BotBuildQueue queue)
+        public BotsController(IBotService botService, BotBuildSubmission submission, BotBuildQueue queue, LiveEvents? live = null, OperationTrace? trace = null)
         {
             _botService = botService;
             _submission = submission;
             _queue = queue;
+            _live = live;
+            _trace = trace;
         }
 
-        private IActionResult AcceptedBuild(BotBuildJobDto job) =>
-            AcceptedAtAction(nameof(GetBuildJob), new { id = job.BotId, jobId = job.Id }, job);
+        private IActionResult AcceptedBuild(BotBuildJobDto job)
+        {
+            _live?.Invalidate("bots");
+            return AcceptedAtAction(nameof(GetBuildJob), new { id = job.BotId, jobId = job.Id }, job);
+        }
 
         // POST /api/bots: publish bot, schema and job in one transaction.
         [HttpPost]
@@ -58,6 +65,7 @@ namespace tbc.Controllers
         public async Task<IActionResult> Update(int id, [FromBody] UpdateBotRequest req)
         {
             var dto = await _botService.UpdateAsync(id, req);
+            if (dto is not null) _live?.Invalidate("bots");
             return dto is null
                 ? NotFound()
                 : Ok(dto);
@@ -67,7 +75,7 @@ namespace tbc.Controllers
         [HttpDelete("{id:int}")]
         public async Task<IActionResult> Delete(int id)
         {
-            var deleted = await _botService.DeleteAsync(id);
+            var deleted = await RunDirect(id, "Delete", () => _botService.DeleteAsync(id));
             return deleted
                 ? NoContent()
                 : NotFound(new { error = $"Bot with id={id} not found" });
@@ -85,10 +93,27 @@ namespace tbc.Controllers
         [HttpPost("{id:int}/stop")]
         public async Task<IActionResult> Stop(int id)
         {
-            var stopped = await _botService.StopAsync(id);
+            var stopped = await RunDirect(id, "Stop", () => _botService.StopAsync(id));
             return stopped
                 ? NoContent()
                 : NotFound(new { error = $"Bot with id={id} not found or failed to stop" });
+        }
+
+        private async Task<bool> RunDirect(int id, string kind, Func<Task<bool>> action)
+        {
+            _trace?.BeginRequest(HttpContext?.Request.Headers["X-TBC-Operation-Id"].ToString(), id, kind);
+            try
+            {
+                var result = await action();
+                _trace?.Finish(result ? "succeeded" : "unknown");
+                return result;
+            }
+            catch
+            {
+                _trace?.Finish("unknown");
+                throw;
+            }
+            finally { _live?.Invalidate(); }
         }
 
         // POST /api/bots/{id}/rebuild

@@ -8,6 +8,7 @@ using tbc.Services.CodeGen;
 DirectoryInfo? root = new DirectoryInfo(Directory.GetCurrentDirectory());
 while (root is not null && !File.Exists(Path.Combine(root.FullName, "TBC_2.0_plan.txt"))) root = root.Parent;
 if (root is null) throw new InvalidOperationException("Run this smoke inside the TBC repository.");
+await LiveChecks.RunAsync();
 var templates = Path.Combine(root.FullName, "tbc", "Templates");
 var temp = Directory.CreateTempSubdirectory("tbc-runtime-smoke-").FullName;
 try

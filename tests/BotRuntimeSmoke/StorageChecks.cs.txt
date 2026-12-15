@@ -129,7 +129,7 @@ internal static class StorageChecks
             started.SetResult();
             try { await Task.Delay(Timeout.Infinite, ct); }
             finally { stopped.TrySetResult(); }
-        }, port: 0, loopback: true);
+        }, port: 0, loopback: true, journal: journal);
         await app.StartAsync();
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         try
@@ -182,6 +182,32 @@ internal static class StorageChecks
                 using var response = await client.SendAsync(request);
                 response.EnsureSuccessStatusCode();
             }
+            // A real SSE connection must deliver a journal commit without any
+            // timer-driven requests. The initial event also synchronizes reconnects.
+            using (var streamTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+            using (var response = await client.GetAsync("/api/live", HttpCompletionOption.ResponseHeadersRead, streamTimeout.Token))
+            {
+                response.EnsureSuccessStatusCode();
+                Require(response.Content.Headers.ContentType?.MediaType == "text/event-stream", "dashboard SSE content type");
+                await using var body = await response.Content.ReadAsStreamAsync(streamTimeout.Token);
+                using var reader = new StreamReader(body);
+                async Task ReadChange()
+                {
+                    while (await reader.ReadLineAsync(streamTimeout.Token) is { } line)
+                        if (line == "event: change")
+                        {
+                            Require(await reader.ReadLineAsync(streamTimeout.Token) == "data: {}", "dashboard SSE payload");
+                            return;
+                        }
+                    throw new Exception("Dashboard SSE ended before journal change.");
+                }
+                await ReadChange();
+                Seed("IncomingUpdate", "Observed", 11, content: "live journal event");
+                await ReadChange();
+                using var eventDb = Open(path);
+                Require(eventDb.Events.Any(e => e.Content == "live journal event"), "SSE emitted after commit");
+            }
+            Console.WriteLine("Dashboard SSE committed journal notification passed.");
             // Write a fresh committed event after checkpoint, then back up the live database.
             Seed("MessageSend", "Succeeded", 12, content: "backup WAL record");
             var backup = Path.Combine(folder, "downloaded.db");

@@ -1,0 +1,83 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { operationActive, operationLabels, operationSummary, operationTimeline } from '../operationProgress';
+import './OperationProgress.css';
+
+export function OperationProgress({ operation, onClose }) {
+    const dialog = useRef(null);
+    useEffect(() => {
+        const element = dialog.current;
+        if (!element.open) {
+            if (typeof element.showModal === 'function') element.showModal();
+            else element.setAttribute('open', ''); // test/non-dialog fallback
+        }
+        return () => {
+            if (typeof element.close === 'function' && element.open) element.close();
+        };
+    }, []);
+    const summary = operationSummary(operation);
+    const steps = operationTimeline(operation);
+    const active = operationActive(operation);
+    const latestStep = steps[steps.length - 1];
+    useEffect(() => {
+        dialog.current?.querySelector('.operation-step:last-child')?.scrollIntoView?.({ block: 'nearest' });
+    }, [latestStep?.index, latestStep?.state]);
+    return (
+        <dialog ref={dialog} className="operation-dialog" aria-labelledby="operation-title"
+            onCancel={event => { event.preventDefault(); onClose(); }}>
+            <div className="operation-heading">
+                <div>
+                    <div className="operation-eyebrow">TBC / ОПЕРАЦИЯ</div>
+                    <h2 id="operation-title">{operationLabels[operation.kind] || operation.kind}</h2>
+                    <p className="operation-bot-name">{operation.name || 'Новый бот'}{operation.job && ` · #${operation.job.id}`}</p>
+                </div>
+                <button type="button" className="operation-close" aria-label="Закрыть ход операции" onClick={onClose}>×</button>
+            </div>
+            <div className={`operation-result ${summary.state}`} role="status" aria-live="polite">
+                <span className="operation-result-dot" aria-hidden="true" />
+                {summary.text}
+            </div>
+            <ol className="operation-timeline" aria-label="Этапы операции">
+                {steps.map(item => (
+                    <li key={`${item.index}-${item.state}`} className={`operation-step ${item.state}`}
+                        style={{ '--step-delay': `${Math.min(item.index * 65, 260)}ms` }}>
+                        <span className="operation-step-icon" aria-hidden="true">{item.state === 'done' ? '✓' : item.state === 'error' ? '!' : item.state === 'unknown' ? '?' : ''}</span>
+                        <div className="operation-step-content">
+                            <span className="operation-step-text">{item.text}</span>
+                            {item.detail && <small>{item.detail}</small>}
+                        </div>
+                    </li>
+                ))}
+            </ol>
+            {!operation.liveConnected && active && <p className="operation-notice" role="status">Связь SSE прервана. Переподключаемся; последнее подтверждённое состояние сохранено.</p>}
+            {operation.job?.status === 'Failed' && <p className="operation-notice error" role="alert">{operation.job.error || 'Подробности в логах API.'}</p>}
+            {operation.requestState === 'unknown' && summary.state !== 'success' && <p className="operation-notice error" role="alert">{operation.error || 'Ответ сервера не получен.'}</p>}
+            <div className="operation-footer">
+                <p>{active ? 'Можно свернуть окно: операция продолжится.' : summary.state === 'success' && operation.job ? 'Запуск контейнера подтверждён. Готовность Telegram проверяется отдельно.' : 'История текущего сеанса доступна в разделе «Операции».'}</p>
+                <button type="button" className="operation-action" onClick={onClose}>{active ? 'Свернуть' : 'Закрыть'}</button>
+            </div>
+        </dialog>
+    );
+}
+
+export function OperationDock({ operations, onOpen }) {
+    const [expanded, setExpanded] = useState(false);
+    if (!operations.length) return null;
+    const count = operations.filter(operationActive).length;
+    return (
+        <aside className="operation-dock" aria-label="Последние операции">
+            {expanded && <div className="operation-dock-list">
+                <div className="operation-dock-caption">Последние операции этого сеанса</div>
+                {operations.map(op => {
+                    const summary = operationSummary(op);
+                    return <button key={op.id} type="button" className="operation-dock-item" onClick={() => { setExpanded(false); onOpen(op.id); }}>
+                        <span><strong>{operationLabels[op.kind]}</strong><small>{op.name || 'Новый бот'}</small></span>
+                        <span className={`operation-dock-state ${summary.state}`}>{summary.text}</span>
+                    </button>;
+                })}
+            </div>}
+            <button type="button" className="operation-dock-toggle" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+                Операции {count > 0 ? `· ${count} в работе` : `· ${operations.length}`} <span aria-hidden="true">{expanded ? '▾' : '▴'}</span>
+            </button>
+        </aside>
+    );
+}

@@ -109,7 +109,7 @@ namespace GeneratedBot
                 using var journal = new BotJournal(database, BotConfig.BotId, BotConfig.SchemaId, token);
                 BotConfig.Journal = journal;
                 await using var app = BotDashboard.Create(database, BotConfig.BotId, BotConfig.SchemaId,
-                    instance, stoppingToken => PollTelegramAsync(token, stoppingToken));
+                    instance, stoppingToken => PollTelegramAsync(token, stoppingToken), journal: journal);
                 // Generic host handles SIGTERM/Ctrl+C and awaits the polling worker before journal disposal.
                 await app.RunAsync();
             }

@@ -17,15 +17,17 @@ namespace tbc.Services
         private readonly AppDbContext _db;
         private readonly DockerResourceIdentity _identity;
         private readonly IBotOperationGate _gate;
+        private readonly OperationTrace? _trace;
         // A legacy container may be retired after its registration moves to the
         // replacement, but only if this scoped service verified it beforehand.
         private readonly HashSet<BotDeploymentContainer> _verifiedLegacyContainers = new();
 
-        public ContainerService(AppDbContext db, DockerResourceIdentity identity, IBotOperationGate gate)
+        public ContainerService(AppDbContext db, DockerResourceIdentity identity, IBotOperationGate gate, OperationTrace? trace = null)
         {
             _db = db;
             _identity = identity;
             _gate = gate;
+            _trace = trace;
 
             var dockerUri = Environment.OSVersion.Platform == PlatformID.Win32NT
                 ? new Uri("npipe://./pipe/docker_engine")
@@ -97,6 +99,7 @@ namespace tbc.Services
                 {
                     WaitBeforeKillSeconds = 10
                 });
+                if (_trace?.IsDirect == true) _trace.Advance(2);
                 await _client.Containers.RemoveContainerAsync(id, new ContainerRemoveParameters());
             }
             catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)

@@ -21,15 +21,17 @@ namespace tbc.Services
         private readonly IDockerBotBuilder _builder;
         private readonly string _templatesPath;
         private readonly IBotOperationGate _gate;
+        private readonly OperationTrace? _trace;
 
         public BotService(AppDbContext db,
                           IDockerBotBuilder builder,
                           IWebHostEnvironment env,
-                          IBotOperationGate gate)
+                          IBotOperationGate gate, OperationTrace? trace = null)
         {
             _db = db;
             _builder = builder;
             _gate = gate;
+            _trace = trace;
             _templatesPath = Path.Combine(env.ContentRootPath, "Templates");
         }
 
@@ -77,6 +79,7 @@ namespace tbc.Services
             await BotBuildQueue.ThrowIfActiveAsync(_db, id);
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null) return false;
+            _trace?.Advance(1);
 
             if (!string.IsNullOrEmpty(bot.ContainerId))
             {
@@ -88,9 +91,12 @@ namespace tbc.Services
                 }
             }
 
+            _trace?.Advance(3); // no registered container, or it was removed
             _db.BotInstances.Remove(bot);
             await _db.SaveChangesAsync();
+            _trace?.Advance(4);
             await TryCleanupAsync(id, deleted: true);
+            _trace?.Advance(5);
             return true;
         }
 
@@ -100,18 +106,22 @@ namespace tbc.Services
             await BotBuildQueue.ThrowIfActiveAsync(_db, id);
             var bot = await _db.BotInstances.FindAsync(id);
             if (bot is null || string.IsNullOrEmpty(bot.ContainerId)) return false;
+            _trace?.Advance(1);
 
             try
             {
                 // Capture the image of bots deployed before the history migration.
                 var registered = await _builder.InspectRegisteredContainerAsync(bot.Id, bot.ContainerId);
                 await _builder.StopAndRemoveBot(bot.Id, bot.ContainerId);
+                _trace?.Advance(3);
                 if (DockerCleanupPolicy.IsFullImageId(registered?.ImageId))
                     bot.CurrentImageId ??= registered!.ImageId;
                 bot.Status = "Stopped";
                 bot.ContainerId = null;
                 await _db.SaveChangesAsync();
+                _trace?.Advance(4);
                 await TryCleanupAsync(id);
+                _trace?.Advance(5);
                 return true;
             }
             catch (Exception ex)
@@ -243,6 +253,7 @@ namespace tbc.Services
                 Console.WriteLine($"[BotService] GeneratedCode length={generatedCode.Length}");
                 Console.WriteLine($"[BotService] GeneratedProj length={generatedProj.Length}");
                 Console.WriteLine($"[BotService] GeneratedDocker length={generatedDocker.Length}");
+                _trace?.Advance(3);
             }
             catch (Exception ex)
             {
@@ -257,6 +268,7 @@ namespace tbc.Services
             try
             {
                 image = await _builder.BuildImageAsync(bot.Id, schemaId, generatedCode, generatedProj, generatedDocker);
+                _trace?.Advance(5);
             }
             catch (Exception ex)
             {
@@ -285,6 +297,7 @@ namespace tbc.Services
                 if (!string.IsNullOrEmpty(oldId))
                     previous = await _builder.InspectRegisteredContainerAsync(bot.Id, oldId);
                 candidate = await _builder.CreateContainerAsync(image);
+                _trace?.Advance(6);
             }
             catch (Exception ex)
             {
@@ -302,6 +315,7 @@ namespace tbc.Services
             {
                 if (previous is { WasRunning: true })
                     await _builder.StopContainerAsync(previous);
+                _trace?.Advance(7);
             }
             catch (Exception ex)
             {
@@ -312,6 +326,7 @@ namespace tbc.Services
             try
             {
                 await _builder.StartContainerAsync(candidate);
+                _trace?.Advance(8);
             }
             catch (Exception ex)
             {
@@ -367,6 +382,7 @@ namespace tbc.Services
                 }
             }
 
+            _trace?.Advance(9);
             Console.WriteLine($"[BotService] === New container registered: {candidate.ContainerId} ===");
             // Cleanup is intentionally after the database commit. If removal
             // fails, keep the new registration and report the leftover in logs.

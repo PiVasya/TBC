@@ -14,6 +14,8 @@ public sealed class BotJournal : IDisposable
     private bool _disposed;
     public string RunId { get; } = Guid.NewGuid().ToString("N");
     public int SchemaId { get; }
+    // Notification only after the SQLite transaction has committed.
+    public event Action? Changed;
 
     public BotJournal(string path, int botId, int schemaId, string secret)
     {
@@ -99,6 +101,7 @@ public sealed class BotJournal : IDisposable
             entry.SchemaId = SchemaId;
             db.Events.Add(entry);
             db.SaveChanges();
+            Changed?.Invoke();
         }
     }
 
@@ -116,6 +119,7 @@ public sealed class BotJournal : IDisposable
             db.Events.Add(NewEvent("RuntimeStopped", "Succeeded"));
             db.SaveChanges();
             _disposed = true;
+            Changed?.Invoke();
         }
     }
 }

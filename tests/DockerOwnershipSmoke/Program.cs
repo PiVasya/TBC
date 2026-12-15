@@ -47,6 +47,9 @@ try
     Check(BotDashboardRoute.Target("172.20.0.4", "GET", "http://other/", "") is null, "Dashboard arbitrary URL rejected");
     Check(BotDashboardRoute.Target("127.0.0.1", "GET", "api/info", "") is null, "Dashboard loopback rejected");
     Check(BotDashboardRoute.Target("example.org", "GET", "api/info", "") is null, "Dashboard unverified host rejected");
+    Check(BotDashboardRoute.Target("172.20.0.4", "GET", "api/live", "")?.AbsoluteUri ==
+        "http://172.20.0.4:8080/api/live", "Dashboard fixed SSE endpoint");
+    Check(BotDashboardRoute.Target("172.20.0.4", "POST", "api/live", "") is null, "Dashboard SSE is read-only");
     Check(BotDashboardRoute.Target("172.20.0.4", "POST", "api/db/checkpoint", "") is not null, "Dashboard maintenance allowed");
     Check(BotDashboardRoute.Target("172.20.0.4", "POST", "api/db/rows", "") is null, "Dashboard arbitrary write rejected");
     Check(BotDashboardRoute.Target("172.20.0.4", "GET", "api/info", new string('x', 2049)) is null, "Dashboard oversized query rejected");
