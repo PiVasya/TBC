@@ -10,6 +10,10 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using GeneratedBot.Storage;
+using GeneratedBot.Web;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Telegram.Bot;
@@ -94,7 +98,105 @@ internal static class StorageChecks
         var other = Path.Combine(args[0], "bot2.db");
         using (var journal = new BotJournal(other, 2, 1, token)) { }
         using (var db = Open(other)) Require(db.Users.Count() == 0 && db.Runs.Count() == 1, "bot isolation");
+        await DashboardChecks(args[0], token);
         Console.WriteLine("SQLite persistence, journaling and Telegram graph smoke checks passed.");
+    }
+
+    private static async Task DashboardChecks(string folder, string token)
+    {
+        var path = Path.Combine(folder, "dashboard.db");
+        const string instance = "test-bot-dashboard";
+        using var journal = new BotJournal(path, 3, 5, token);
+        void Seed(string kind, string outcome, long? userId = null, int minutesAgo = 5, string? content = null)
+        {
+            var entry = journal.NewEvent(kind, outcome, chatId: userId, userId: userId, content: content);
+            entry.AtUtc = DateTime.UtcNow.AddMinutes(-minutesAgo);
+            journal.Write(entry, userId is long uid ? new BotUser { Id = uid, Username = $"user{uid}",
+                FirstSeenUtc = entry.AtUtc, LastSeenUtc = entry.AtUtc } : null);
+        }
+        Seed("IncomingMessage", "Observed", 11, content: "<script>alert(1)</script>");
+        Seed("IncomingMessage", "Observed", 11);
+        Seed("IncomingUpdate", "Observed", 12);
+        Seed("MessageSend", "Started", 11);
+        Seed("MessageSend", "Succeeded", 11);
+        Seed("AdminNotification", "Succeeded");
+        Seed("MessageSend", "Failed", 11);
+        Seed("IncomingMessage", "Observed", 13, 120);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var app = BotDashboard.Create(path, 3, 5, instance, async ct =>
+        {
+            started.SetResult();
+            try { await Task.Delay(Timeout.Infinite, ct); }
+            finally { stopped.TrySetResult(); }
+        }, port: 0, loopback: true);
+        await app.StartAsync();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+            using var client = new HttpClient { BaseAddress = new Uri(address), Timeout = TimeSpan.FromSeconds(15) };
+            using (var wrong = await client.GetAsync("/api/info")) Require(wrong.StatusCode == HttpStatusCode.NotFound, "dashboard route identity required");
+            client.DefaultRequestHeaders.Add("X-TBC-Instance", instance);
+            async Task<JsonDocument> Json(string route)
+            {
+                using var response = await client.GetAsync(route);
+                response.EnsureSuccessStatusCode();
+                Require(response.Headers.GetValues("X-TBC-Instance").Single() == instance, "dashboard response identity");
+                return JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            }
+            Require((await client.GetStringAsync("/")).Contains("Bot Workspace"), "real dashboard HTML");
+            Require((await client.GetStringAsync("/dashboard.js")).Contains("renderOverview"), "real dashboard JS");
+            Require((await client.GetStringAsync("/dashboard.css")).Contains(".metrics"), "real dashboard CSS");
+            using (var info = await Json("/api/info")) Require(info.RootElement.GetProperty("botId").GetInt32() == 3, "dashboard bot identity");
+            using (var doc = await Json("/api/overview?hours=1"))
+            {
+                var totals = doc.RootElement.GetProperty("totals");
+                Require(totals.GetProperty("messages").GetInt64() == 4, "dashboard message count");
+                Require(totals.GetProperty("incoming").GetInt64() == 2, "dashboard incoming count");
+                Require(totals.GetProperty("outgoing").GetInt64() == 2, "dashboard outgoing excludes attempts and failures");
+                Require(totals.GetProperty("uniqueUsers").GetInt64() == 2 && totals.GetProperty("totalUsers").GetInt64() == 3, "dashboard period unique users");
+                Require(totals.GetProperty("failures").GetInt64() == 1, "dashboard failed count");
+                var series = doc.RootElement.GetProperty("series").EnumerateArray().ToArray();
+                Require(series.Sum(s => s.GetProperty("incoming").GetInt64()) == 2 && series.Sum(s => s.GetProperty("outgoing").GetInt64()) == 2, "dashboard chart agrees with totals");
+            }
+            using (var doc = await Json("/api/overview?hours=24")) Require(doc.RootElement.GetProperty("totals").GetProperty("uniqueUsers").GetInt64() == 3, "dashboard different period");
+            using (var doc = await Json("/api/events?hours=1&kind=IncomingMessage&search=11"))
+            {
+                var rows = doc.RootElement.GetProperty("rows");
+                Require(rows.GetArrayLength() == 2, "dashboard filters");
+                var id = rows[0].GetProperty("id").GetInt64();
+                using var detail = await Json($"/api/event?id={id}");
+                Require(detail.RootElement.GetProperty("Kind").GetString() == "IncomingMessage", "dashboard event details");
+            }
+            using (var users = await Json("/api/users?search=user12")) Require(users.RootElement.GetProperty("rows").GetArrayLength() == 1, "dashboard user search");
+            using (var db = await Json("/api/db")) Require(db.RootElement.GetProperty("tables").GetArrayLength() == 5 && db.RootElement.GetProperty("journalMode").GetString() == "wal", "dashboard database metadata");
+            using (var rows = await Json("/api/db/rows?table=Users")) Require(rows.RootElement.GetProperty("rows").GetArrayLength() == 3, "dashboard table viewer");
+            using (var invalid = await client.GetAsync("/api/db/rows?table=Events%3BDROP%20TABLE%20Users")) Require(invalid.StatusCode == HttpStatusCode.BadRequest, "dashboard table allowlist");
+            using (var invalid = await client.GetAsync("/api/overview?hours=99999")) Require(invalid.StatusCode == HttpStatusCode.BadRequest, "dashboard range limit");
+            using (var integrity = await Json("/api/db/integrity")) Require(integrity.RootElement.GetProperty("ok").GetBoolean(), "dashboard integrity");
+            using (var invalid = await client.PostAsync("/api/db/checkpoint", null)) Require(invalid.StatusCode == HttpStatusCode.BadRequest, "dashboard checkpoint custom header required");
+            using (var request = new HttpRequestMessage(HttpMethod.Post, "/api/db/checkpoint"))
+            {
+                request.Headers.Add("X-TBC-Operation", "checkpoint");
+                using var response = await client.SendAsync(request);
+                response.EnsureSuccessStatusCode();
+            }
+            // Write a fresh committed event after checkpoint, then back up the live database.
+            Seed("MessageSend", "Succeeded", 12, content: "backup WAL record");
+            var backup = Path.Combine(folder, "downloaded.db");
+            using (var response = await client.GetAsync("/api/db/backup"))
+            {
+                response.EnsureSuccessStatusCode();
+                Require(response.Content.Headers.ContentDisposition?.DispositionType == "attachment", "backup attachment");
+                await File.WriteAllBytesAsync(backup, await response.Content.ReadAsByteArrayAsync());
+            }
+            using (var restored = Open(backup)) Require(restored.Events.Any(e => e.Content == "backup WAL record") && restored.Users.Count() == 3, "live backup contains committed WAL data");
+            using (var original = Open(path)) Require(original.Events.Any(e => e.Content == "backup WAL record") && original.Users.Count() == 3, "maintenance retains data");
+        }
+        finally { await app.StopAsync(); }
+        await stopped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Console.WriteLine("Individual dashboard HTTP, analytics, backup and maintenance smoke checks passed.");
     }
 
     private static BotDbContext Open(string path) => new(new DbContextOptionsBuilder<BotDbContext>()

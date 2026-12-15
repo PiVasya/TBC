@@ -10,7 +10,7 @@ using Telegram.Bot.Types.ReplyMarkups;
 using Telegram.Bot.Types;
 using GeneratedBot.Storage;
 using System.Text.Json;
-using System.Runtime.InteropServices;
+using GeneratedBot.Web;
 
 namespace GeneratedBot
 {
@@ -100,50 +100,53 @@ namespace GeneratedBot
 
         static async Task Main()
         {
-            using var shutdown = new CancellationTokenSource();
-            using var signal = OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()
-                ? PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx =>
-                { ctx.Cancel = true; shutdown.Cancel(); }) : null;
-            ConsoleCancelEventHandler onCancel = (_, args) => { args.Cancel = true; shutdown.Cancel(); };
-            Console.CancelKeyPress += onCancel;
             try
             {
                 const string token = {{ TelegramTokenLiteral }};
-                using var journal = new BotJournal("/data/bot.db", BotConfig.BotId, BotConfig.SchemaId, token);
+                const string database = "/data/bot.db";
+                var instance = Environment.GetEnvironmentVariable("TBC_WEB_INSTANCE")
+                    ?? throw new InvalidOperationException("Missing bot web route identity.");
+                using var journal = new BotJournal(database, BotConfig.BotId, BotConfig.SchemaId, token);
                 BotConfig.Journal = journal;
-                try
-                {
-                    var bot = new TelegramBotClient(token);
-                    await RuntimeLog.ApiAsync("DeleteWebhook", async () =>
-                    {
-                        await bot.DeleteWebhook(cancellationToken: shutdown.Token);
-                        return true;
-                    });
-                    RuntimeLog.Write("PollingStarted", "Succeeded");
-                    Console.WriteLine("Bot started...");
-                    // Await polling so SIGTERM can stop it and flush delayed deletes.
-                    await bot.ReceiveAsync(UpdateHandler, ErrorHandler, cancellationToken: shutdown.Token);
-                }
-                catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
-                catch (Exception ex)
-                {
-                    RuntimeLog.Write("RuntimeError", "Failed", error: ex);
-                    Console.Error.WriteLine($"Bot runtime failed ({ex.GetType().Name}).");
-                    Environment.ExitCode = 1;
-                }
-                finally
-                {
-                    shutdown.Cancel();
-                    await RuntimeLog.DrainDeletesAsync();
-                }
+                await using var app = BotDashboard.Create(database, BotConfig.BotId, BotConfig.SchemaId,
+                    instance, stoppingToken => PollTelegramAsync(token, stoppingToken));
+                // Generic host handles SIGTERM/Ctrl+C and awaits the polling worker before journal disposal.
+                await app.RunAsync();
             }
             catch (Exception ex)
             {
-                // No token, connection string or message body in technical logs.
                 Console.Error.WriteLine($"Bot storage/runtime initialization or shutdown failed ({ex.GetType().Name}).");
                 Environment.ExitCode = 1;
             }
-            finally { Console.CancelKeyPress -= onCancel; }
+        }
+
+        private static async Task PollTelegramAsync(string token, CancellationToken stoppingToken)
+        {
+            using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            try
+            {
+                var bot = new TelegramBotClient(token);
+                await RuntimeLog.ApiAsync("DeleteWebhook", async () =>
+                {
+                    await bot.DeleteWebhook(cancellationToken: shutdown.Token);
+                    return true;
+                });
+                RuntimeLog.Write("PollingStarted", "Succeeded");
+                Console.WriteLine("Bot started...");
+                await bot.ReceiveAsync(UpdateHandler, ErrorHandler, cancellationToken: shutdown.Token);
+            }
+            catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                RuntimeLog.Write("RuntimeError", "Failed", error: ex);
+                Console.Error.WriteLine($"Bot runtime failed ({ex.GetType().Name}).");
+                Environment.ExitCode = 1;
+            }
+            finally
+            {
+                shutdown.Cancel();
+                await RuntimeLog.DrainDeletesAsync();
+            }
         }
 
         static async Task UpdateHandler(ITelegramBotClient bot, Update upd, CancellationToken ct)

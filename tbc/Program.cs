@@ -21,6 +21,12 @@ builder.Services.AddDbContext<AppDbContext>(options =>
 
 // 3) Контроллеры и ваши сервисы
 builder.Services.AddControllers();
+builder.Services.AddHttpClient("BotDashboard", client => client.Timeout = Timeout.InfiniteTimeSpan)
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false, UseCookies = false, UseProxy = false,
+        ConnectTimeout = TimeSpan.FromSeconds(5), PooledConnectionLifetime = TimeSpan.Zero
+    });
 builder.Services.AddSingleton<DockerResourceIdentity>();
 builder.Services.AddSingleton<IBotOperationGate, PostgresBotOperationGate>();
 builder.Services.AddScoped<IDockerBotBuilder, DockerBotBuilder>();

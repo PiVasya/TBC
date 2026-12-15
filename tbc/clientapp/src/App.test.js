@@ -24,6 +24,7 @@ test('shows the running bot and its new build separately, including on initial l
     listBots.mockResolvedValue([{ ...bot, latestBuild: job }]);
     render(<App />);
     expect(await screen.findByText('Running')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Панель бота/ })).toHaveAttribute('href', '/bots/1/');
     expect(screen.getByText('Пересборка #22: Сборка образа')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Stop' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled();

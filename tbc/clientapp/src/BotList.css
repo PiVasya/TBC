@@ -116,3 +116,6 @@
 
 .bot-row.pending { border-color: #0284c7; background: #f0f9ff; }
 .bot-row.pending .bot-status { background: #0369a1; }
+
+.bot-dashboard-link { display: inline-flex; align-items: center; padding: 6px 12px; border: 1px solid #0369a1; border-radius: 4px; color: #075985; background: #fff; font-size: .85rem; text-decoration: none; font-weight: 600; }
+.bot-dashboard-link:hover, .bot-dashboard-link:focus-visible { background: #e0f2fe; }

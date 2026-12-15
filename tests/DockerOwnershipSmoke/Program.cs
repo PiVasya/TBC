@@ -35,6 +35,21 @@ try
     Check(!identity.MatchesDataVolume(labels, 15, birth), "Container labels cannot authorize a volume");
     Check(!identity.MatchesDataVolume(new Dictionary<string, string>(volumeLabels)
         { [DockerResourceIdentity.InstanceLabel] = "other" }, 15, birth), "Foreign SQLite volume");
+    var webInstance = "tbc-bot-15-v42-" + new string('a', 32);
+    Check(BotDashboardRoute.MatchesInstance(15, "42", "/" + webInstance, webInstance), "Dashboard exact instance");
+    Check(!BotDashboardRoute.MatchesInstance(16, "42", "/" + webInstance, webInstance), "Dashboard wrong bot");
+    Check(!BotDashboardRoute.MatchesInstance(15, "43", "/" + webInstance, webInstance), "Dashboard wrong schema");
+    Check(!BotDashboardRoute.MatchesInstance(15, "42", "/foreign", webInstance), "Dashboard wrong name");
+    Check(!BotDashboardRoute.MatchesInstance(15, "42", null, null), "Dashboard never routes legacy image");
+    Check(BotDashboardRoute.Target("172.20.0.4", "GET", "api/overview", "?hours=24")?.AbsoluteUri ==
+        "http://172.20.0.4:8080/api/overview?hours=24", "Dashboard fixed internal endpoint");
+    Check(BotDashboardRoute.Target("172.20.0.4", "GET", "../api/secret", "") is null, "Dashboard traversal rejected");
+    Check(BotDashboardRoute.Target("172.20.0.4", "GET", "http://other/", "") is null, "Dashboard arbitrary URL rejected");
+    Check(BotDashboardRoute.Target("127.0.0.1", "GET", "api/info", "") is null, "Dashboard loopback rejected");
+    Check(BotDashboardRoute.Target("example.org", "GET", "api/info", "") is null, "Dashboard unverified host rejected");
+    Check(BotDashboardRoute.Target("172.20.0.4", "POST", "api/db/checkpoint", "") is not null, "Dashboard maintenance allowed");
+    Check(BotDashboardRoute.Target("172.20.0.4", "POST", "api/db/rows", "") is null, "Dashboard arbitrary write rejected");
+    Check(BotDashboardRoute.Target("172.20.0.4", "GET", "api/info", new string('x', 2049)) is null, "Dashboard oversized query rejected");
     var foreign = new Dictionary<string, string>(labels) { [DockerResourceIdentity.InstanceLabel] = "tbc-other" };
     Check(!identity.MatchesRegisteredContainer(foreign, 15), "Foreign installation");
     var unmanaged = new Dictionary<string, string>(labels) { [DockerResourceIdentity.ManagedLabel] = "false" };

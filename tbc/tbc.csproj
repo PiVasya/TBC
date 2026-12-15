@@ -13,6 +13,7 @@
   <ItemGroup>
     <Compile Remove="compiler\**" />
     <Compile Remove="Templates/Storage/**/*.cs" />
+    <Compile Remove="Templates/Web/**/*.cs" />
     <EmbeddedResource Remove="Templates/Storage/**" />
     <Content Remove="compiler\**" />
 	  <Content Include="Templates\**\*.*" Exclude="Templates/**/bin/**;Templates/**/obj/**">

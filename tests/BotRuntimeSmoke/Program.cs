@@ -33,6 +33,7 @@ try
     project.Root!.Element("PropertyGroup")!.Add(new XElement("StartupObject", "GeneratedBot.StorageChecks"));
     project.Save(Path.Combine(temp, "BotCode.csproj"));
     DockerBotBuilder.CopyStorageSource(templates, temp);
+    DockerBotBuilder.CopyWebSource(templates, temp);
     File.Copy(Path.Combine(root.FullName, "tests", "BotRuntimeSmoke", "StorageChecks.cs.txt"),
         Path.Combine(temp, "StorageChecks.cs"));
 

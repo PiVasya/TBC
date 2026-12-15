@@ -54,6 +54,7 @@ namespace tbc.Services
                 await File.WriteAllTextAsync(Path.Combine(basePath, "Program.cs"), botCode);
                 await File.WriteAllTextAsync(Path.Combine(basePath, "Dockerfile"), botDocker);
                 CopyStorageSource(_templatesPath, basePath);
+                CopyWebSource(_templatesPath, basePath);
 
                 Console.WriteLine("[DockerBotBuilder] Building image...");
                 await RunProcessOrThrow("docker", new[] { "build" }.Concat(labels)
@@ -82,12 +83,14 @@ namespace tbc.Services
         // Create without starting: the previous bot can still receive Telegram updates.
         public async Task<BotDeploymentContainer> CreateContainerAsync(BuiltBotImage image)
         {
-            var labels = CreateLabelArguments(image.BotId, image.SchemaId);
+            var labels = CreateLabelArguments(image.BotId, image.SchemaId)
+                .Concat(new[] { "--label", $"{BotDashboardRoute.InstanceLabel}={image.ContainerName}" });
             var volume = await EnsureDataVolumeAsync(image.BotId);
             Console.WriteLine($"[DockerBotBuilder] Creating container {image.ContainerName} in network '{_networkName}'...");
             var output = await RunProcessOrThrow("docker", new[] { "create" }.Concat(labels)
                 .Concat(new[] { "--name", image.ContainerName, "--network", _networkName,
-                    "--mount", $"type=volume,source={volume},target=/data,volume-nocopy", image.ImageId }));
+                    "--mount", $"type=volume,source={volume},target=/data,volume-nocopy",
+                    "--env", $"TBC_WEB_INSTANCE={image.ContainerName}", image.ImageId }));
             var containerId = output.Trim();
             if (!DockerResourceIdentity.IsFullContainerId(containerId))
                 throw new InvalidOperationException("Docker did not return a full container ID.");
@@ -151,6 +154,19 @@ namespace tbc.Services
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                 File.Copy(file, target);
             }
+        }
+
+        public static void CopyWebSource(string templatesPath, string destination)
+        {
+            // Fixed source list; no runtime files, build cache or arbitrary paths.
+            var web = Path.Combine(destination, "Web");
+            var assets = Path.Combine(destination, "wwwroot");
+            Directory.CreateDirectory(web);
+            Directory.CreateDirectory(assets);
+            foreach (var name in new[] { "BotDashboard.cs", "DashboardStore.cs" })
+                File.Copy(Path.Combine(templatesPath, "Web", name), Path.Combine(web, name));
+            foreach (var name in new[] { "index.html", "dashboard.css", "dashboard.js" })
+                File.Copy(Path.Combine(templatesPath, "Web", "wwwroot", name), Path.Combine(assets, name));
         }
 
         public Task<BotDeploymentContainer?> InspectRegisteredContainerAsync(int botId, string containerId) =>

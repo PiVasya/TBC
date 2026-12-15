@@ -168,6 +168,7 @@ export default function App() {
                                         {running && (
                                             <button className="app-button outline sm" disabled={busy} onClick={() => handleStop(b)}>Stop</button>
                                         )}
+                                        {running && <a className="bot-dashboard-link" href={`/bots/${b.id}/`} target="_blank" rel="noopener noreferrer">Панель бота ↗</a>}
                                         <button className="app-button sm" disabled={busy} onClick={() => openEdit(b)}>Edit</button>
                                         <button className="app-button outline sm" disabled={busy} onClick={() => remove(b)}>Delete</button>
                                     </div>
