@@ -7,6 +7,7 @@ namespace tbc.Models.DTO
         string? AdminId,
         string? ContainerId,
         string Status,
-        DateTime CreatedAt
+        DateTime CreatedAt,
+        BotBuildJobDto? LatestBuild = null
     );
 }

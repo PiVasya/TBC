@@ -28,6 +28,7 @@ builder.Services.AddScoped<IContainerService, ContainerService>();
 builder.Services.AddScoped<BotService>();
 builder.Services.AddScoped<IBotService>(services => services.GetRequiredService<BotService>());
 builder.Services.AddScoped<BotBuildQueue>();
+builder.Services.AddScoped<BotBuildSubmission>();
 builder.Services.AddScoped<Func<BotService>>(services => () => services.GetRequiredService<BotService>());
 builder.Services.AddScoped<BotBuildJobRunner>();
 builder.Services.AddHostedService<BotBuildWorker>();
@@ -92,6 +93,11 @@ app.UseRouting();
 app.Use(async (context, next) =>
 {
     try { await next(context); }
+    catch (InvalidBuildRequestException ex) when (!context.Response.HasStarted)
+    {
+        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+        await context.Response.WriteAsJsonAsync(new { error = ex.Message });
+    }
     catch (BotOperationBusyException ex) when (!context.Response.HasStarted)
     {
         context.Response.StatusCode = StatusCodes.Status409Conflict;

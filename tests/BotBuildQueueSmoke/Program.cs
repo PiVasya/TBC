@@ -146,6 +146,7 @@ try
         Require(await db.BotInstances.CountAsync() == 1, "Deleting one bot removed another bot.");
     }
     await WorkerSmoke.RunAsync(OpenDb);
+    await SubmissionSmoke.RunAsync(OpenDb);
 
     // The squashed initial migration creates all tables. A downgrade to zero
     // intentionally drops them, so run this only in the isolated test schema.

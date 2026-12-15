@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using tbc.Data;     
 using tbc.Models.Entities;
+using tbc.Services;
 
 namespace tbc.Controllers
 {
@@ -12,7 +13,12 @@ namespace tbc.Controllers
     public class SchemasController : ControllerBase
     {
         private readonly AppDbContext _db;
-        public SchemasController(AppDbContext db) => _db = db;
+        private readonly IBotOperationGate _gate;
+        public SchemasController(AppDbContext db, IBotOperationGate gate)
+        {
+            _db = db;
+            _gate = gate;
+        }
 
         // GET api/bots/schemas
         [HttpGet]
@@ -23,7 +29,7 @@ namespace tbc.Controllers
 
             var list = await _db.BotSchemas
                 .Where(s => s.BotInstanceId == botId)
-                .OrderByDescending(s => s.CreatedAt)
+                .OrderByDescending(s => s.CreatedAt).ThenByDescending(s => s.Id)
                 .Select(s => new
                 {
                     s.Id,
@@ -56,6 +62,8 @@ namespace tbc.Controllers
             int botId,
             [FromBody] JsonDocument schemaJson)
         {
+            await using var lease = await _gate.AcquireAsync(botId);
+            await BotBuildQueue.ThrowIfActiveAsync(_db, botId);
             if (!await _db.BotInstances.AnyAsync(b => b.Id == botId))
                 return NotFound(new { error = "Bot not found" });
 

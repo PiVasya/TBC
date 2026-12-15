@@ -11,21 +11,30 @@ namespace tbc.Controllers
     public class BotsController : ControllerBase
     {
         private readonly IBotService _botService;
+        private readonly BotBuildSubmission _submission;
+        private readonly BotBuildQueue _queue;
 
-        public BotsController(IBotService botService)
-            => _botService = botService;
-
-        // POST /api/bots
-        [HttpPost]
-        public async Task<IActionResult> Create([FromBody] CreateBotRequest req)
+        public BotsController(IBotService botService, BotBuildSubmission submission, BotBuildQueue queue)
         {
-            if (string.IsNullOrWhiteSpace(req.Name))
-                return BadRequest(new { error = "Name is required" });
-            if (string.IsNullOrWhiteSpace(req.TelegramToken))
-                return BadRequest(new { error = "TelegramToken is required" });
+            _botService = botService;
+            _submission = submission;
+            _queue = queue;
+        }
 
-            var dto = await _botService.CreateAsync(req);
-            return CreatedAtAction(nameof(Get), new { id = dto.Id }, dto);
+        private IActionResult AcceptedBuild(BotBuildJobDto job) =>
+            AcceptedAtAction(nameof(GetBuildJob), new { id = job.BotId, jobId = job.Id }, job);
+
+        // POST /api/bots: publish bot, schema and job in one transaction.
+        [HttpPost]
+        public async Task<IActionResult> Create([FromBody] CreateBotRequest req) =>
+            AcceptedBuild(await _submission.CreateAsync(req));
+
+        // GET /api/bots/{id}/build-jobs/{jobId}
+        [HttpGet("{id:int}/build-jobs/{jobId:long}")]
+        public async Task<IActionResult> GetBuildJob(int id, long jobId)
+        {
+            var job = await _queue.GetAsync(jobId);
+            return job is null || job.BotId != id ? NotFound() : Ok(job);
         }
 
         // GET /api/bots/{id}
@@ -68,10 +77,8 @@ namespace tbc.Controllers
         [HttpPost("{id:int}/start")]
         public async Task<IActionResult> Start(int id)
         {
-            var started = await _botService.StartAsync(id);
-            return started
-                ? NoContent()
-                : NotFound(new { error = $"Bot with id={id} not found or failed to start" });
+            var job = await _submission.StartAsync(id);
+            return job is null ? NotFound(new { error = $"Bot with id={id} not found" }) : AcceptedBuild(job);
         }
 
         // POST /api/bots/{id}/stop
@@ -86,19 +93,10 @@ namespace tbc.Controllers
 
         // POST /api/bots/{id}/rebuild
         [HttpPost("{id:int}/rebuild")]
-        public async Task<IActionResult> Rebuild(int id, [FromBody] UpdateBotRequest req)
+        public async Task<IActionResult> Rebuild(int id, [FromBody] RebuildBotRequest req)
         {
-            try
-            {
-                var dto = await _botService.RebuildAsync(id, req);
-                return dto is null
-                    ? NotFound(new { error = $"Bot with id={id} not found" })
-                    : Ok(dto);
-            }
-            catch (BotDeploymentException ex)
-            {
-                return StatusCode(500, new { error = ex.Message });
-            }
+            var job = await _submission.RebuildAsync(id, req);
+            return job is null ? NotFound(new { error = $"Bot with id={id} not found" }) : AcceptedBuild(job);
         }
     }
 }

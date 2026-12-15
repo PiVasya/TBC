@@ -33,47 +33,26 @@ namespace tbc.Services
             _templatesPath = Path.Combine(env.ContentRootPath, "Templates");
         }
 
-        public Task<IEnumerable<BotDto>> ListAsync() =>
-            _db.BotInstances
-               .AsNoTracking()
-               .OrderBy(b => b.Id)
-               .Select(b => new BotDto(b.Id, b.Name, b.Token, b.AdminId, b.ContainerId, b.Status, b.CreatedAt))
-               .ToListAsync()
-               .ContinueWith(t => (IEnumerable<BotDto>)t.Result);
-
-        public async Task<BotDto> CreateAsync(CreateBotRequest req)
+        // A single query returns the registration and its latest job together.
+        // The job DTO contains no token, schema payload or internal claim ID.
+        private IQueryable<BotDto> BotViews(int? id = null)
         {
-            // Publish the bot and schema only after the operation gate is acquired.
-            // Other requests must not see a half-created bot without the gate.
-            await using var transaction = await _db.Database.BeginTransactionAsync();
-            var bot = new BotInstance
-            {
-                Name = req.Name,
-                Token = req.TelegramToken,
-                AdminId = req.AdminId,
-                Status = "Creating",
-                CreatedAt = DateTime.UtcNow
-            };
-            _db.BotInstances.Add(bot);
-            await _db.SaveChangesAsync();  // bot.Id появился
-
-            await using var lease = await _gate.AcquireAsync(bot.Id);
-            // 2) сохраняем схему
-            _db.BotSchemas.Add(new BotSchema
-            {
-                BotInstanceId = bot.Id,
-                Content = req.Schema.GetRawText(),
-                CreatedAt = DateTime.UtcNow
-            });
-            await _db.SaveChangesAsync();
-
-            await transaction.CommitAsync();
-
-            // 3) стартуем контейнер
-            await RestartContainerAsync(bot);
-
-            return ToDto(bot);
+            var latestJobs = _db.BotBuildJobs.AsNoTracking().Where(job =>
+                !_db.BotBuildJobs.Any(newer => newer.BotId == job.BotId && newer.Id > job.Id));
+            var bots = _db.BotInstances.AsNoTracking();
+            if (id is int botId) bots = bots.Where(bot => bot.Id == botId);
+            return from bot in bots
+                   join job in latestJobs on bot.Id equals job.BotId into jobs
+                   from job in jobs.DefaultIfEmpty()
+                   orderby bot.Id
+                   select new BotDto(bot.Id, bot.Name, bot.Token, bot.AdminId, bot.ContainerId,
+                       bot.Status, bot.CreatedAt, job == null ? null : new BotBuildJobDto(
+                           job.Id, job.BotId, job.SchemaId, job.Kind, job.Status, job.CreatedAt,
+                           job.UpdatedAt, job.StartedAt, job.FinishedAt, job.FailedStage, job.Error));
         }
+
+        public async Task<IEnumerable<BotDto>> ListAsync() =>
+            await BotViews().ToListAsync();
 
         public async Task<BotDto?> UpdateAsync(int id, UpdateBotRequest req)
         {
@@ -86,15 +65,11 @@ namespace tbc.Services
             bot.Token = req.TelegramToken;
             bot.AdminId = req.AdminId;
             await _db.SaveChangesAsync();
-            return ToDto(bot);
+            return await GetByIdAsync(bot.Id);
         }
 
         public Task<BotDto?> GetByIdAsync(int id) =>
-            _db.BotInstances
-               .AsNoTracking()
-               .Where(b => b.Id == id)
-               .Select(b => new BotDto(b.Id, b.Name, b.Token, b.AdminId, b.ContainerId, b.Status, b.CreatedAt))
-               .FirstOrDefaultAsync();
+            BotViews(id).SingleOrDefaultAsync();
 
         public async Task<bool> DeleteAsync(int id)
         {
@@ -146,6 +121,8 @@ namespace tbc.Services
             }
         }
 
+        // Synchronous entry points retained for the existing deployment smoke tests.
+        // HTTP uses BotBuildSubmission exclusively.
         public async Task<bool> StartAsync(int id)
         {
             await using var lease = await _gate.AcquireAsync(id);

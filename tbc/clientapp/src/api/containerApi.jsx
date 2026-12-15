@@ -1,8 +1,8 @@
 ﻿// clientapp/src/api/containerApi.js
 const API_BASE = '/api/containers';
 
-export async function getContainers() {
-    const res = await fetch(API_BASE);
+export async function getContainers(signal) {
+    const res = await fetch(API_BASE, { signal, cache: 'no-store' });
     if (!res.ok) throw new Error('Не удалось получить список контейнеров');
     return res.json();
 }

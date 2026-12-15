@@ -94,3 +94,25 @@
 .panel .button-group {
     margin-top: 0;
 }
+
+/* The current Docker registration and the requested build are separate states. */
+.bot-info {
+    flex-wrap: wrap;
+    min-width: 0;
+}
+
+.build-status {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.85rem;
+    overflow-wrap: anywhere;
+}
+
+.build-status.active { color: #075985; }
+.build-status.failed { color: #991b1b; }
+.button-group { flex-shrink: 0; flex-wrap: wrap; }
+.button-group button:disabled { opacity: 0.55; cursor: not-allowed; }
+
+.bot-row.pending { border-color: #0284c7; background: #f0f9ff; }
+.bot-row.pending .bot-status { background: #0369a1; }

@@ -19,6 +19,7 @@ export default function BotManager() {
     const [schema, setSchema] = useState({ nodes: [], edges: [] });
     const [name, setName] = useState('');
     const [token, setToken] = useState('');
+    const [adminId, setAdminId] = useState('');
     const [schemaVersions, setSchemaVersions] = useState([]);
     const [chosenVersion, setChosenVersion] = useState(null);
 
@@ -37,19 +38,20 @@ export default function BotManager() {
 
     // ========== Режим «Создать нового» ==========
     const handleNew = () => {
-        setName(''); setToken('');
+        setName(''); setToken(''); setAdminId('');
         setSchema({ nodes: [], edges: [] });
         setMode('new');
     };
 
     const submitNew = async () => {
         try {
-            const dto = await createBot({
+            const job = await createBot({
                 name,
                 telegramToken: token,
+                adminId,
                 schema,
             });
-            alert(`Бот создан (id=${dto.id})`);
+            alert(`Задание принято (бот №${job.botId}, сборка №${job.id})`);
             await refreshBots();
             setMode('list');
         } catch (e) {
@@ -132,6 +134,11 @@ export default function BotManager() {
                         <label>
                             Telegram-токен<br />
                             <input value={token} onChange={e => setToken(e.target.value)} />
+                        </label>
+                        <br /><br />
+                        <label>
+                            Telegram ID администратора<br />
+                            <input value={adminId} onChange={e => setAdminId(e.target.value)} />
                         </label>
                         <br /><br />
                         <button onClick={() => setMode('list')}>← Отмена</button>{' '}

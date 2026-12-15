@@ -3,7 +3,7 @@ import ReactFlow, { ReactFlowProvider, Background, Controls } from 'reactflow';
 import 'reactflow/dist/style.css';
 import './NodeEditor.css';
 import useFlow, { attachCallbacks } from '../hooks/useFlow';
-import { listSchemas, getSchema, postSchema } from '../api/schemaApi';
+import { listSchemas, getSchema } from '../api/schemaApi';
 import { createBot, rebuildBot } from '../api/botApi';
 import NodeSettingsPanel from './InlineNodeEditor';
 
@@ -90,15 +90,13 @@ export default function NodeEditor({
         setSaving(true);
         try {
             if (!botId) {
-                const dto = await createBot({ name, telegramToken: token, adminId, schema: { nodes, edges } });
-                if (dto.status === 'Error') {
-                    alert('Бот сохранён, но сборка или запуск не удались. Подробности в логах API.');
-                }
-                onCreated(dto);
+                const job = await createBot({ name, telegramToken: token, adminId, schema: { nodes, edges } });
+                onCreated(job);
             } else {
-                await postSchema(botId, { nodes, edges });
-                await rebuildBot(botId, { name, telegramToken: token, adminId });
-                onRebuilt();
+                const job = await rebuildBot(botId, {
+                    name, telegramToken: token, adminId, schema: { nodes, edges }
+                });
+                onRebuilt(job);
             }
             setDirty(false);
         } catch (e) {
@@ -111,7 +109,7 @@ export default function NodeEditor({
     return (
         <div className="node-editor-container">
             <div className="sidebar">
-                <button className="app-button outline sm" onClick={onBack}>← Назад</button>
+                <button className="app-button outline sm" disabled={saving} onClick={onBack}>← Назад</button>
                 <h3>{botId ? 'Редактировать бота' : 'Новый бот'}</h3>
 
                 <label>Имя бота<br />
@@ -124,7 +122,7 @@ export default function NodeEditor({
                     <input className="form-input" value={adminId} onChange={e => setadminId(e.target.value)} />
                 </label>
 
-                <button className="app-button sm" disabled={!dirty || saving} onClick={handleSave}>{saving ? 'Сборка…' : '💾 Сохранить'}</button>
+                <button className="app-button sm" disabled={!dirty || saving} onClick={handleSave}>{saving ? 'Отправка…' : '💾 Сохранить'}</button>
 
                 <h3>Версии схемы</h3>
                 <div style={{ margin: '0.5rem 0' }}>

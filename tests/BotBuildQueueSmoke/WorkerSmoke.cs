@@ -85,13 +85,13 @@ internal static class WorkerSmoke
                 var queue = new BotBuildQueue(db);
                 var runner = new BotBuildJobRunner(queue, () => service, gate, NullLogger<BotBuildJobRunner>.Instance);
 
-                // The old HTTP mutation path must reject even a queued job.
+                // Synchronous deployment smoke entry points must reject even a queued job.
                 await ExpectBusyAsync(() => service.StartAsync(botId));
                 await ExpectBusyAsync(() => service.StopAsync(botId));
                 await ExpectBusyAsync(() => service.DeleteAsync(botId));
                 await ExpectBusyAsync(() => service.RebuildAsync(botId, new UpdateBotRequest()));
                 await ExpectBusyAsync(() => service.UpdateAsync(botId, new UpdateBotRequest()));
-                Check(fake.Calls.Count == 0, "Legacy API touched Docker for queued bot.");
+                Check(fake.Calls.Count == 0, "Synchronous path touched Docker for queued bot.");
                 await using (await gate.AcquireAsync(botId))
                 {
                     Check(!await runner.RunNextAsync(), "Busy bot was claimed.");
@@ -171,7 +171,7 @@ internal static class WorkerSmoke
     }
 
     // Test scope isolates gate IDs from any real deployment in the same DB.
-    private sealed class MemoryGate : IBotOperationGate
+    internal sealed class MemoryGate : IBotOperationGate
     {
         private readonly ConcurrentDictionary<int, byte> held = new();
         public bool IsHeld(int botId) => held.ContainsKey(botId);
@@ -255,7 +255,7 @@ internal static class WorkerSmoke
         }
     }
 
-    private sealed class TestEnvironment(string root) : IWebHostEnvironment
+    internal sealed class TestEnvironment(string root) : IWebHostEnvironment
     {
         public string ApplicationName { get; set; } = "BotBuildQueueSmoke";
         public string EnvironmentName { get; set; } = "Testing";
